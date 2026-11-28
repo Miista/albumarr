@@ -264,6 +264,13 @@ h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.03em; }
 .kind-pill.single { background: oklch(0.5 0.12 190 / .92); }
 .kind-pill.artist { background: oklch(0.62 0.17 40 / .95); }
 .kind-pill.broadcast, .kind-pill.other { background: oklch(0.4 0.02 270 / .92); }
+.kind-pill.playlist { background: oklch(0.55 0.16 150 / .92); }
+.kind-pill.inline-pill { padding: 1px 7px; font-size: 9.5px; box-shadow: none; margin-right: 6px; vertical-align: 1px; }
+
+/* A pasted playlist link, read by SoulSync: shown like an album page, under the search box. */
+.playlist-card { display: flex; flex-direction: column; gap: 24px; margin-top: 8px; }
+.playlist-body { display: flex; flex-direction: column; gap: 24px; }
+.playlist-body .tracklist li { grid-template-columns: 36px 1fr; }
 
 /* Status pill, styled like reaparr's run-pill: tinted, bordered, with a dot. */
 .status-pill {

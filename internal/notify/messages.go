@@ -71,17 +71,20 @@ func Compose(e Event, who Audience, appURL string, poster bool) Message {
 		m.Body = artist + "\nIt was approved, but starting it failed, so it will not begin by itself."
 		m.Click = albumLink(appURL, r)
 	}
-	if poster && r.AlbumID != "" {
+	if poster && r.AlbumID != "" && r.Kind != requests.KindPlaylist {
 		m.Attach = coverart.DefaultBase + "/release-group/" + r.AlbumID + "/front-500"
 	}
 	return m
 }
 
-// albumLink opens the album's sheet. The ID is a UUID (checked when the request
+// albumLink opens the album's sheet, or for a playlist the requests page. The ID is a UUID (checked when the request
 // was made), so nothing in it can break out of the address.
 func albumLink(appURL string, r requests.Record) string {
 	if r.AlbumID == "" {
 		return ""
+	}
+	if r.Kind == requests.KindPlaylist {
+		return link(appURL, "#/requests") // a playlist has no page of its own
 	}
 	return link(appURL, "#album="+r.AlbumID)
 }

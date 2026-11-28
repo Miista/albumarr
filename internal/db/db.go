@@ -178,6 +178,18 @@ var migrations = []string{
 	// Lidarr" link. It is not the address albumarr talks to (that one is usually
 	// only reachable from the server), so it is its own optional setting.
 	`ALTER TABLE lidarr ADD COLUMN web_url TEXT NOT NULL DEFAULT '';`,
+
+	// 5: playlist requests, handed to SoulSync instead of Lidarr. They share the table
+	// and the flow with albums. album_id holds "playlist:<source>:<key>" for them, so
+	// the one-pending index covers playlists too; source and link are what was
+	// pasted, track_count and image what SoulSync read from it, and target the
+	// mirrored playlist's ID in SoulSync once approved.
+	`ALTER TABLE requests ADD COLUMN kind        TEXT    NOT NULL DEFAULT 'album' CHECK (kind IN ('album', 'playlist'));
+	ALTER TABLE requests ADD COLUMN source      TEXT    NOT NULL DEFAULT '';
+	ALTER TABLE requests ADD COLUMN link        TEXT    NOT NULL DEFAULT '';
+	ALTER TABLE requests ADD COLUMN image       TEXT    NOT NULL DEFAULT '';
+	ALTER TABLE requests ADD COLUMN track_count INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE requests ADD COLUMN target      TEXT    NOT NULL DEFAULT '';`,
 }
 
 func (d *DB) migrate() error {

@@ -77,7 +77,7 @@
     </div>
     <div class="title-block" v-else>
       <h1>Find an album</h1>
-      <p class="lede">Search for an album or an artist, and see what is already in the library.</p>
+      <p class="lede">Search for an album or an artist, and see what is already in the library.<span v-if="me?.playlists_enabled"> Or paste a playlist link to request the whole playlist.</span></p>
     </div>
 
     <p class="banner" v-if="me && !me.lidarr_configured"><span v-if="me.role === 'admin'">Lidarr is not set up yet, so library status is not shown. <a href="#/settings" @click.prevent="go('settings')">Open settings</a></span><span v-else>Library status is not available yet. An admin needs to set things up.</span></p>
@@ -85,11 +85,82 @@
 
     <form class="search-box" @submit.prevent="search" role="search" v-if="!artist">
       <svg class="search-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.8"></circle><path d="M10.6 10.6L14 14"></path></svg>
-      <input class="input" type="search" v-model="query" @input="onInput" @keydown.escape="clear" placeholder="Search albums or artists…" aria-label="Search albums or artists" autofocus autocomplete="off">
+      <input class="input" type="search" v-model="query" @input="onInput" @keydown.escape="clear" :placeholder="me?.playlists_enabled ? 'Search albums or artists, or paste a playlist link…' : 'Search albums or artists…'" aria-label="Search albums or artists" autofocus autocomplete="off">
       <button type="button" class="search-clear" v-if="query" @click="clear" aria-label="Clear search">
         <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 2l6 6M8 2L2 8"></path></svg>
       </button>
     </form>
+
+    <!-- A pasted playlist link: what SoulSync read from it, and a way to ask for it. -->
+    <section class="playlist-card" v-if="linkMode && !artist" aria-live="polite">
+      <div class="search-error" v-if="plError">
+        <p class="error-text" role="alert">{{ plError }}</p>
+      </div>
+      <div class="sheet-top" v-else-if="plLoading" role="status" aria-label="Reading the playlist">
+        <div class="sheet-cover cover sk-block" aria-hidden="true"></div>
+        <div class="sheet-info" aria-hidden="true">
+          <div class="sk-tags"><span class="sk-block sk-tag"></span><span class="sk-block sk-tag"></span></div>
+          <div class="sk-title"><span class="sk-line w80"></span></div>
+          <span class="sk-line w45"></span>
+          <div class="sk-block sk-button"></div>
+        </div>
+      </div>
+      <!-- A real element, not <template v-if>: petite-vue cannot place a v-if that is a direct child of template content. -->
+      <div class="playlist-body" v-else-if="pl">
+        <div class="sheet-top">
+          <div class="sheet-cover cover" :style="{ '--hue': hueFor(pl?.name) }">
+            <span class="cover-fallback">{{ pl?.name }}</span>
+            <img v-if="pl?.image" :src="pl?.image" alt="" referrerpolicy="no-referrer" @error="$event.target.remove()">
+          </div>
+          <div class="sheet-info">
+            <div class="sheet-pills">
+              <span class="kind-pill playlist">Playlist</span>
+              <span class="tag">{{ sourceLabel(pl?.source) }}</span>
+            </div>
+            <h2>{{ pl?.name }}</h2>
+            <div class="sheet-artist" v-if="pl?.owner">{{ pl?.owner }}</div>
+            <dl class="facts">
+              <div><dt>Tracks</dt><dd>{{ pl?.trackCount }}</dd></div>
+            </dl>
+            <div class="request" v-if="pl?.request && canApprove()">
+              <p class="note-text">Requested by {{ pl?.request?.requester?.name }} {{ ago(pl?.request?.createdAt) }}. It is waiting for an approver.</p>
+              <p class="ok-text" v-if="notice" role="status">{{ notice }}</p>
+              <p class="error-text" v-if="rowError[pl?.request?.id]" role="alert">{{ rowError[pl?.request?.id] }}</p>
+              <div class="req-actions inline">
+                <button type="button" class="btn primary" @click="approve(pl?.request, true)" :disabled="busy[pl?.request?.id]"><span class="spinner" v-if="busy[pl?.request?.id]"></span>{{ busy[pl?.request?.id] ? 'Working…' : 'Approve' }}</button>
+                <button type="button" class="btn" v-if="declining !== pl?.request?.id" @click="startDecline(pl?.request)" :disabled="busy[pl?.request?.id]">Decline</button>
+              </div>
+              <form class="decline-form" v-if="declining === pl?.request?.id" @submit.prevent="decline(pl?.request, true)">
+                <input class="input plain" v-model="declineReason" maxlength="500" placeholder="Reason (optional, shown to the requester)" aria-label="Reason for declining" autocomplete="off">
+                <button type="submit" class="btn" :disabled="busy[pl?.request?.id]">Decline</button>
+                <button type="button" class="btn quiet" @click="cancelDecline">Cancel</button>
+              </form>
+            </div>
+            <p class="note-text" v-else-if="pl?.request && !plNote">A request for this playlist is waiting for an approver.</p>
+            <div class="request" v-if="(!pl?.request && !pl?.requested && mayRequestPlaylist()) || plNote || plRequestError">
+              <button type="button" class="btn primary" v-if="!pl?.request && !pl?.requested && mayRequestPlaylist()" @click="requestPlaylist" :disabled="plRequesting">
+                <span class="spinner" v-if="plRequesting"></span>{{ plRequesting ? 'Requesting…' : 'Request playlist' }}
+              </button>
+              <p class="ok-text" v-if="plNote">{{ plNote }}</p>
+              <p class="error-text" v-if="plRequestError" role="alert">{{ plRequestError }}</p>
+            </div>
+            <a class="ext-link" v-if="pl?.url" :href="pl?.url" target="_blank" rel="noopener noreferrer">Open on {{ sourceLabel(pl?.source) }} &#8599;</a>
+          </div>
+        </div>
+        <div class="sheet-tracks" v-if="pl?.tracks?.length">
+          <div class="tracks-head">
+            <h3>Tracks</h3>
+            <span class="faint" v-if="pl?.trackCount > pl?.tracks?.length">The first {{ pl?.tracks?.length }} of {{ pl?.trackCount }}</span>
+          </div>
+          <ol class="tracklist">
+            <li v-for="(t, i) in (pl?.tracks || [])" :key="i">
+              <span class="num">{{ i + 1 }}</span>
+              <span class="name">{{ t.title }}<span class="faint" v-if="t.artist"> · {{ t.artist }}</span></span>
+            </li>
+          </ol>
+        </div>
+      </div>
+    </section>
 
     <div class="artist-strip" v-if="!artist && artistHitsLoading && !artistHits.length" aria-hidden="true">
       <span class="artist-chip sk-chip" v-for="i in 3" :key="i"><span class="avatar sk-block"></span><span class="sk-chip-text"><span class="sk-line w70"></span><span class="sk-line w45"></span></span></span>
@@ -149,7 +220,7 @@
       </div>
     </div>
 
-    <div class="empty" v-else-if="!artist && !loading && !error">
+    <div class="empty" v-else-if="!artist && !loading && !error && !linkMode">
       <div class="icon">
         <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9 3v11.55A4 4 0 1 0 11 18V8h6V3H9z"></path></svg>
       </div>
@@ -532,11 +603,11 @@
       <div class="req-row" :class="{ dragging: drag && drag.active && drag.id === r.id }" :style="rowShift(r) ? { transform: 'translateX(' + rowShift(r) + 'px)' } : null"
            @pointerdown="swipeStart($event, r)" @pointermove="swipeMove($event, r)" @pointerup="swipeEnd($event, r)" @pointercancel="drag = null">
         <button type="button" class="req-open" @click="openRequest(r)" :aria-label="'Open ' + r.title">
-          <span class="req-cover cover" :style="{ '--hue': hueFor(r.title) }"><span class="cover-fallback">{{ r.title }}</span><img :src="'/api/cover/' + r.albumId" alt="" loading="lazy" @error="$event.target.remove()"></span>
+          <span class="req-cover cover" :style="{ '--hue': hueFor(r.title) }"><span class="cover-fallback">{{ r.title }}</span><img v-if="r.kind !== 'playlist' || r.image" :src="r.kind === 'playlist' ? r.image : '/api/cover/' + r.albumId" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.remove()"></span>
         </button>
         <div class="req-text">
           <div class="title">{{ r.title }}</div>
-          <div class="artist">{{ r.artist }}</div>
+          <div class="artist"><span class="kind-pill playlist inline-pill" v-if="r.kind === 'playlist'">Playlist</span>{{ r.artist }}<span class="faint" v-if="r.kind === 'playlist' && r.tracks"> · {{ r.tracks }} tracks</span></div>
           <div class="req-who" v-if="canApprove()">{{ r.requester.name }}</div>
           <div class="req-meta">Asked {{ ago(r.createdAt) }}<span v-if="r.decidedBy"> · {{ r.state === 'declined' ? 'declined' : 'approved' }}{{ r.autoApproved ? ' automatically' : ' by ' + r.decidedBy.name }} {{ ago(r.decidedAt) }}</span></div>
           <div class="req-reason" v-if="r.state === 'declined' && r.declineReason">“{{ r.declineReason }}”</div>
@@ -669,6 +740,7 @@
 </div>
 
 <script src="vendor/petite-vue.iife.js"></script>
+<script src="vendor/soulsync-url-detect.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

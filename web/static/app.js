@@ -12,6 +12,9 @@ const DEBOUNCE_MS = 600;
 const SWIPE_W = 96; // how far a row slides to show its Delete button
 const MIN_QUERY = 2;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// LINK is something pasted rather than typed: an address, or Apple's itunes:/applemusic: URIs.
+// What kind of link it is, is SoulSync's own detection's to say (vendor/soulsync-url-detect.js).
+const LINK = /^(?:https?:\/\/|www\.|itunes:|applemusic:)|(?:^|[./])(?:spotify\.com|deezer\.com|deezer\.page\.link|apple\.com|youtube\.com|youtu\.be)\//i;
 
 // api is fetch, except that a 401 (the sign-in ended) reloads the page, which the
 // login gate sends through sign-in and back again.
@@ -90,6 +93,16 @@ function App() {
     requesting: false,
     requestNote: '',
     requestError: '',
+
+    // a pasted playlist link: what SoulSync read from it, and asking for it
+    linkMode: false, // the search box holds a link, so it shows a playlist, not search results
+    pl: null, // POST /api/playlist/preview
+    plLink: null, // what the link detection made of the link, sent again with the request
+    plLoading: false,
+    plError: '',
+    plRequesting: false,
+    plNote: '',
+    plRequestError: '',
 
     // --- settings page ---
 
@@ -261,6 +274,11 @@ function App() {
     // canApprove): an approver's request goes straight to Lidarr, a user's waits.
     mayRequest() {
       return !!this.me && this.me.role !== 'none' && !!this.me.requests_enabled;
+    },
+
+    // Playlists go to SoulSync, so they can be requested whether or not Lidarr is set up.
+    mayRequestPlaylist() {
+      return !!this.me && this.me.role !== 'none' && !!this.me.playlists_enabled;
     },
 
     canApprove() {
@@ -698,6 +716,23 @@ function App() {
       this.loadingMore = false;
       this.moreError = '';
 
+      // A pasted link is a playlist to request, not words to search for.
+      this.linkMode = !!(this.me && this.me.playlists_enabled && LINK.test(q));
+      if (this.linkMode) {
+        this.artistHits = [];
+        this.artistHitsLoading = false;
+        this.albums = [];
+        this.hasMore = false;
+        this.searched = false;
+        this.loading = false;
+        this.error = '';
+        this.replaceQuery('');
+        await this.previewPlaylist(q, mine);
+        return;
+      }
+      this.pl = null;
+      this.plError = '';
+
       if (q.length < MIN_QUERY) {
         this.artistHits = [];
         this.artistHitsLoading = false;
@@ -837,6 +872,68 @@ function App() {
     clear() {
       this.query = '';
       this.search();
+    },
+
+    // --- a pasted playlist link ---
+
+    // previewPlaylist reads the link the way SoulSync does, then has SoulSync read the
+    // playlist, so the person sees what they are asking for. Only playlists: albums are
+    // found by searching, and requested from Lidarr.
+    async previewPlaylist(q, mine) {
+      this.pl = null;
+      this.plLink = null;
+      this.plError = '';
+      this.plNote = '';
+      this.plRequestError = '';
+      const d = SoulSyncURLDetect.detectPlaylistUrl(q);
+      if (!SoulSyncURLDetect.isDetected(d)) {
+        this.plError = d.error;
+        return;
+      }
+      if (d.kind && d.kind !== 'playlist') {
+        this.plError = 'That is ' + (d.kind === 'album' ? 'an album' : 'a song') + ', not a playlist. Search for the album by name instead.';
+        return;
+      }
+      this.plLink = { source: d.source, url: d.url, id: d.id || '' };
+      this.plLoading = true;
+      try {
+        const pl = await this.send('/api/playlist/preview', this.plLink);
+        if (mine !== seq) return;
+        this.pl = pl;
+      } catch (e) {
+        if (mine !== seq) return;
+        this.plError = e.message;
+      } finally {
+        if (mine === seq) this.plLoading = false;
+      }
+    },
+
+    async requestPlaylist() {
+      if (this.plRequesting || !this.pl || !this.plLink) return;
+      const mine = seq;
+      this.plRequesting = true;
+      this.plNote = '';
+      this.plRequestError = '';
+      try {
+        const out = await this.send('/api/playlist/request', this.plLink);
+        if (mine !== seq) return;
+        this.plNote = {
+          added: 'Requested. It is on its way to the library.',
+          pending: 'Requested. An approver will look at it first.',
+          added_unsearched: 'Requested, but it could not be started right now. It will be picked up later.',
+        }[out.result] || 'Requested.';
+        if (out.result === 'pending') this.pl = Object.assign({}, this.pl, { request: out.request });
+        else this.pl = Object.assign({}, this.pl, { request: null, requested: true });
+        if (this.canApprove()) this.refreshPendingCount();
+      } catch (e) {
+        if (mine === seq) this.plRequestError = e.message;
+      } finally {
+        this.plRequesting = false;
+      }
+    },
+
+    sourceLabel(source) {
+      return SoulSyncURLDetect.DETECTED_SOURCE_SERVICE_LABELS[source] || source;
     },
 
     // replaceQuery keeps the search in the URL without touching an open album's hash.
@@ -1188,6 +1285,7 @@ function App() {
         this.swiped = null;
         return;
       }
+      if (r.kind === 'playlist') return; // a playlist has no page here; SoulSync has it
       this.open({ id: r.albumId, title: r.title, artist: r.artist, secondaryTypes: [], cover: '/api/cover/' + r.albumId });
     },
 
@@ -1321,6 +1419,9 @@ function App() {
     // afterDecision brings the screen up to date: the sheet if it was decided there,
     // and always the page behind it, which would otherwise keep showing the request.
     async afterDecision(r, fromSheet) {
+      if (fromSheet && this.pl && this.pl.request && this.pl.request.id === r.id) {
+        this.pl = Object.assign({}, this.pl, { request: null, requested: true });
+      }
       if (fromSheet && this.selected && this.selected.id === r.albumId) await this.loadDetail(r.albumId);
       if (this.page === 'requests') await this.loadRequests();
       else this.refreshPendingCount();

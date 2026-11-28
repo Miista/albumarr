@@ -27,6 +27,7 @@ import (
 	"github.com/Miista/albumarr/internal/notify"
 	"github.com/Miista/albumarr/internal/requests"
 	"github.com/Miista/albumarr/internal/settings"
+	"github.com/Miista/albumarr/internal/soulsync"
 	"github.com/Miista/albumarr/internal/users"
 )
 
@@ -105,6 +106,14 @@ type Artists interface {
 	ArtistPhoto(ctx context.Context, id string, size int) (data []byte, contentType string, err error)
 }
 
+// Playlists is requesting a playlist by its link, handed to SoulSync on approval.
+type Playlists interface {
+	PlaylistsEnabled() bool
+	ResolvePlaylist(ctx context.Context, p auth.Principal, source, link, id string) (soulsync.Playlist, error)
+	PendingPlaylist(pl soulsync.Playlist) (requests.Record, bool, error)
+	SubmitPlaylist(ctx context.Context, p auth.Principal, source, link, id string) (requests.Outcome, error)
+}
+
 // Progress says where albums stand in Lidarr, to show on the requests lists.
 type Progress interface {
 	Progress(ctx context.Context, ids []string) map[string]catalog.Progress
@@ -123,7 +132,15 @@ type Server struct {
 	notifyU  NotifyUser
 	progress Progress
 	artists  Artists
+	lists    Playlists
 	log      zerolog.Logger
+}
+
+// Playlists lets people paste a playlist link and request it. Without it those
+// routes answer 404, as if they were not there.
+func (s *Server) Playlists(p Playlists) *Server {
+	s.lists = p
+	return s
 }
 
 // Artists lets people search for an artist and open their page. Without it those
@@ -193,6 +210,10 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	// route, so the rule is in one place and tested there.
 	mux.HandleFunc("POST /api/album/{id}/request", s.guard(auth.User, s.handleRequest))
 	mux.HandleFunc("GET /api/requests", s.guard(auth.User, s.handleListRequests))
+	// A pasted playlist link: read it (through SoulSync), then ask for it. The same
+	// approval flow as albums decides what happens next.
+	mux.HandleFunc("POST /api/playlist/preview", s.guard(auth.User, s.handlePlaylistPreview))
+	mux.HandleFunc("POST /api/playlist/request", s.guard(auth.User, s.handlePlaylistRequest))
 	mux.HandleFunc("POST /api/requests/{id}/approve", s.guard(auth.Approver, s.handleApprove))
 	mux.HandleFunc("POST /api/requests/{id}/decline", s.guard(auth.Approver, s.handleDecline))
 	mux.HandleFunc("GET /api/artists", s.guard(auth.User, s.handleArtistSearch))
@@ -233,6 +254,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		v := s.settings.View()
 		me["lidarr_configured"] = v.Configured
 		me["requests_enabled"] = v.RequestsEnabled
+		me["playlists_enabled"] = s.lists != nil && s.lists.PlaylistsEnabled()
 		if p.Role == auth.Admin && v.Values.WebURL != "" {
 			me["lidarr_web_url"] = v.Values.WebURL // only admins are shown Lidarr at all
 		}
@@ -492,6 +514,9 @@ func writeOutcome(w http.ResponseWriter, status int, out requests.Outcome) {
 // fixed and say what a person can act on; Lidarr's own words (a bad root folder,
 // a missing profile) and addresses stay in the log, where they belong.
 func (s *Server) requestFailed(w http.ResponseWriter, r *http.Request, err error, what string) {
+	if s.playlistFailed(w, r, err, what) {
+		return
+	}
 	var rejected *lidarr.RejectedError
 	switch {
 	case errors.Is(err, catalog.ErrInvalidID):
@@ -548,7 +573,7 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 	if s.progress != nil {
 		var ids []string
 		for _, rec := range list {
-			if rec.State == requests.Approved {
+			if rec.State == requests.Approved && rec.Kind != requests.KindPlaylist {
 				ids = append(ids, rec.AlbumID)
 			}
 		}

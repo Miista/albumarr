@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/Miista/albumarr/internal/auth"
 	"github.com/Miista/albumarr/internal/catalog"
 	"github.com/Miista/albumarr/internal/musicbrainz"
+	"github.com/Miista/albumarr/internal/soulsync"
 )
 
 // Fulfiller is the part of the catalog the flow uses: whether asking would change
@@ -18,6 +20,27 @@ type Fulfiller interface {
 	Wanted(ctx context.Context, id string) (bool, error)
 	Request(ctx context.Context, albumID, artistID string) (catalog.RequestResult, error)
 }
+
+// Playlists is SoulSync, which takes playlist requests: it reads a pasted link, and
+// on approval saves the playlist and starts downloading what is missing.
+type Playlists interface {
+	Enabled() bool
+	Resolve(ctx context.Context, source, link, id string) (soulsync.Playlist, error)
+	Add(ctx context.Context, p soulsync.Playlist) (string, error)
+}
+
+// PlaylistAsk is a playlist as SoulSync read it, to be recorded.
+type PlaylistAsk struct {
+	Source string
+	Key    string
+	Link   string
+	Name   string
+	Owner  string
+	Image  string
+	Tracks int
+}
+
+func (p PlaylistAsk) key() string { return PlaylistPrefix + p.Source + ":" + p.Key }
 
 // ErrBadInput means the request did not carry what a request needs.
 var ErrBadInput = errors.New("requests: a request needs the album's and the artist's IDs, a title and an artist")
@@ -95,6 +118,65 @@ type Service struct {
 	mu sync.Mutex
 
 	observer Observer
+	pl       Playlists
+}
+
+// SetPlaylists lets people request playlists, which go to SoulSync. Nil, or a
+// SoulSync that is not configured, turns playlist requests off.
+func (s *Service) SetPlaylists(p Playlists) { s.pl = p }
+
+// PlaylistsEnabled reports whether playlists can be requested.
+func (s *Service) PlaylistsEnabled() bool { return s.pl != nil && s.pl.Enabled() }
+
+// ResolvePlaylist reads a pasted link through SoulSync, for the page to show
+// before anyone asks for it.
+func (s *Service) ResolvePlaylist(ctx context.Context, p auth.Principal, source, link, id string) (soulsync.Playlist, error) {
+	if !p.Role.AtLeast(auth.User) || p.Role == auth.None {
+		return soulsync.Playlist{}, ErrForbidden
+	}
+	if !s.PlaylistsEnabled() {
+		return soulsync.Playlist{}, catalog.ErrRequestsDisabled
+	}
+	if !soulsync.ValidSource(source) {
+		return soulsync.Playlist{}, soulsync.ErrBadLink
+	}
+	return s.pl.Resolve(ctx, source, link, id)
+}
+
+// PendingPlaylist is the pending request for a playlist SoulSync read, if any.
+func (s *Service) PendingPlaylist(pl soulsync.Playlist) (Record, bool, error) {
+	return s.store.PendingFor(PlaylistAsk{Source: pl.Source, Key: pl.Key}.key())
+}
+
+// SubmitPlaylist is someone asking for a playlist: the link is read again (the page
+// only sends what it pasted), then it is the same flow as an album. A plain user's
+// request waits for an approver, an approver's or admin's goes straight to SoulSync,
+// and a second ask for a playlist that is waiting is not a second request.
+func (s *Service) SubmitPlaylist(ctx context.Context, p auth.Principal, source, link, id string) (Outcome, error) {
+	pl, err := s.ResolvePlaylist(ctx, p, source, link, id)
+	if err != nil {
+		return Outcome{}, err
+	}
+	ask := PlaylistAsk{Source: pl.Source, Key: pl.Key, Link: pl.URL, Name: pl.Name, Owner: pl.Owner, Image: pl.Image, Tracks: len(pl.Tracks)}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, found, err := s.store.PendingFor(ask.key()); err != nil {
+		return Outcome{}, err
+	} else if found {
+		if p.Role.AtLeast(auth.Approver) {
+			return s.approveLocked(ctx, rec, p)
+		}
+		return Outcome{Result: string(ResultPending), Record: rec}, nil
+	}
+	rec, _, err := s.store.CreatePendingPlaylist(ask, person(p))
+	if err != nil {
+		return Outcome{}, err
+	}
+	if p.Role.AtLeast(auth.Approver) {
+		return s.approveLocked(ctx, rec, p)
+	}
+	s.emit(EventPending, rec, rec.Requester, "")
+	return Outcome{Result: string(ResultPending), Record: rec}, nil
 }
 
 // SetObserver makes o hear about what happens to requests. Nil stops it.
@@ -222,18 +304,46 @@ func (s *Service) Approve(ctx context.Context, by auth.Principal, id int64) (Out
 	if rec.State != Pending {
 		return Outcome{}, ErrNotPending
 	}
-	if !s.f.RequestsEnabled() {
+	enabled := s.f.RequestsEnabled()
+	if rec.Kind == KindPlaylist {
+		enabled = s.PlaylistsEnabled()
+	}
+	if !enabled {
 		return Outcome{}, catalog.ErrRequestsDisabled
 	}
 	return s.approveLocked(ctx, rec, by)
 }
 
+// fulfil hands an approved request on: an album to Lidarr, a playlist to SoulSync,
+// read again from its link so the tracks are today's. A playlist whose pipeline
+// could not be started is in SoulSync but waits, which is what added_unsearched
+// says for an album too.
+func (s *Service) fulfil(ctx context.Context, rec Record) (catalog.RequestResult, string, error) {
+	if rec.Kind != KindPlaylist {
+		res, err := s.f.Request(ctx, rec.AlbumID, rec.ArtistID)
+		return res, "", err
+	}
+	key := strings.TrimPrefix(rec.AlbumID, PlaylistPrefix+rec.Source+":")
+	pl, err := s.pl.Resolve(ctx, rec.Source, rec.Link, key)
+	if err != nil {
+		return "", "", err
+	}
+	target, err := s.pl.Add(ctx, pl)
+	switch {
+	case errors.Is(err, soulsync.ErrBusy) && target != "":
+		return catalog.RequestAddedUnsearched, target, nil
+	case err != nil:
+		return "", "", err
+	}
+	return catalog.RequestAdded, target, nil
+}
+
 func (s *Service) approveLocked(ctx context.Context, rec Record, by auth.Principal) (Outcome, error) {
-	res, err := s.f.Request(ctx, rec.AlbumID, rec.ArtistID)
+	res, target, err := s.fulfil(ctx, rec)
 	if err != nil {
 		return Outcome{}, err // still pending
 	}
-	done, err := s.store.Approve(rec.ID, person(by), string(res), rec.Requester.Sub == by.Sub)
+	done, err := s.store.ApproveTo(rec.ID, person(by), string(res), rec.Requester.Sub == by.Sub, target)
 	if err != nil {
 		return Outcome{}, err
 	}

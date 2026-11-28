@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -45,6 +46,7 @@ import (
 	"github.com/Miista/albumarr/internal/notify"
 	"github.com/Miista/albumarr/internal/requests"
 	"github.com/Miista/albumarr/internal/settings"
+	"github.com/Miista/albumarr/internal/soulsync"
 	"github.com/Miista/albumarr/internal/store"
 	"github.com/Miista/albumarr/internal/users"
 )
@@ -168,6 +170,16 @@ func main() {
 	}()
 	mux := http.NewServeMux()
 	flow := requests.NewService(requests.NewStore(database), cat)
+	// Playlists go to SoulSync, when one is configured. Albums always go to Lidarr.
+	soulsyncURL := os.Getenv("ALBUMARR_SETTING_SOULSYNC_URL")
+	if soulsyncURL != "" {
+		requireHTTPURL(logger, "ALBUMARR_SETTING_SOULSYNC_URL", soulsyncURL)
+	}
+	soul := soulsync.New(soulsyncURL, os.Getenv("ALBUMARR_SETTING_SOULSYNC_API_KEY"))
+	if soulsyncURL != "" && !soul.Enabled() {
+		logger.Warn().Msg("ALBUMARR_SETTING_SOULSYNC_URL is set without ALBUMARR_SETTING_SOULSYNC_API_KEY: playlist requests are off")
+	}
+	flow.SetPlaylists(soul)
 	authn := auth.New(roles, known, logger)
 
 	// Notifications through ntfy. Sending happens in a worker, never in a request;
@@ -181,7 +193,7 @@ func main() {
 	dispatcher := notify.NewDispatcher(notifySettings, ntfyStore, ntfy, logger)
 	flow.SetObserver(dispatcher)
 	go dispatcher.Run(ctx)
-	poller := notify.NewPoller(flow.Store(), cat, notifySettings, dispatcher, logger)
+	poller := notify.NewPoller(flow.Store(), arrivals{albums: cat, playlists: soul, records: flow.Store()}, notifySettings, dispatcher, logger)
 	if raw := os.Getenv("ALBUMARR_NOTIFICATIONS_CHECK_EVERY"); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil {
@@ -198,6 +210,7 @@ func main() {
 	api.New(cat, covers, service, authn, known, flow, problems, logger).
 		Progress(cat).
 		Artists(cat).
+		Playlists(flow).
 		Notifications(notifySettings, notify.NewUserSettings(ntfyStore, notifySettings, ntfy, logger)).
 		Routes(mux)
 
@@ -238,6 +251,30 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+}
+
+// arrivals answers the poller's "is it here yet?" for both kinds of request: an
+// album asks Lidarr, a playlist asks SoulSync whether every track is in the library
+// (or needs a match by hand, which waiting does not fix).
+type arrivals struct {
+	albums    notify.Availability
+	playlists *soulsync.Client
+	records   *requests.Store
+}
+
+func (a arrivals) Available(ctx context.Context, id string) (bool, error) {
+	if !strings.HasPrefix(id, requests.PlaylistPrefix) {
+		return a.albums.Available(ctx, id)
+	}
+	rec, found, err := a.records.LastApproved(id)
+	if err != nil || !found || rec.Target == "" || !a.playlists.Enabled() {
+		return false, err
+	}
+	st, err := a.playlists.Status(ctx, rec.Target)
+	if err != nil {
+		return false, err
+	}
+	return st.Complete(), nil
 }
 
 // readOnlyHint tells the operator how to stop the settings page being used by

@@ -1,0 +1,109 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/Miista/albumarr/internal/requests"
+	"github.com/Miista/albumarr/internal/soulsync"
+)
+
+// playlistLink is what the page sends: the link as pasted, and what SoulSync's own
+// link detection (run in the page) made of it.
+type playlistLink struct {
+	Source string `json:"source"`
+	URL    string `json:"url"`
+	ID     string `json:"id"`
+}
+
+// previewTracks is how many tracks the preview lists; the count says how many there are.
+const previewTracks = 8
+
+func (s *Server) handlePlaylistPreview(w http.ResponseWriter, r *http.Request) {
+	if s.lists == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !writeGuard(w, r) {
+		return
+	}
+	var body playlistLink
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	pl, err := s.lists.ResolvePlaylist(r.Context(), who(r), body.Source, body.URL, body.ID)
+	if err != nil {
+		s.requestFailed(w, r, err, "reading a "+body.Source+" playlist link")
+		return
+	}
+	type track struct {
+		Title  string `json:"title"`
+		Artist string `json:"artist"`
+	}
+	tracks := []track{}
+	for i, t := range pl.Tracks {
+		if i == previewTracks {
+			break
+		}
+		tracks = append(tracks, track{Title: t.TrackName, Artist: t.ArtistName})
+	}
+	out := map[string]any{
+		"source": pl.Source, "name": pl.Name, "owner": pl.Owner, "image": pl.Image, "url": pl.URL,
+		"trackCount": len(pl.Tracks), "tracks": tracks,
+	}
+	if rec, found, err := s.lists.PendingPlaylist(pl); err == nil && found {
+		out["request"] = rec
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, out)
+}
+
+func (s *Server) handlePlaylistRequest(w http.ResponseWriter, r *http.Request) {
+	if s.lists == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !writeGuard(w, r) {
+		return
+	}
+	var body playlistLink
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	p := who(r)
+	out, err := s.lists.SubmitPlaylist(r.Context(), p, body.Source, body.URL, body.ID)
+	if err != nil {
+		s.requestFailed(w, r, err, "request for a "+body.Source+" playlist")
+		return
+	}
+	s.log.Info().Str("by", p.Sub).Msg(fmt.Sprintf("%s requested playlist %s: %s", p.Username, out.Record.AlbumID, out.Result))
+	status := http.StatusCreated
+	if out.Result == string(requests.ResultPending) {
+		status = http.StatusAccepted
+	}
+	writeOutcome(w, status, out)
+}
+
+// playlistFailed answers what went wrong with SoulSync, if it was SoulSync. Its own
+// words for a link it turned down are meant for whoever pasted it, so they are shown.
+func (s *Server) playlistFailed(w http.ResponseWriter, r *http.Request, err error, what string) bool {
+	var rejected *soulsync.RejectedError
+	switch {
+	case errors.Is(err, soulsync.ErrBadLink):
+		http.Error(w, "That link is not one albumarr can read. Paste a playlist link from Spotify, Apple Music, Deezer or YouTube.", http.StatusBadRequest)
+	case errors.Is(err, soulsync.ErrNotPlaylist):
+		http.Error(w, "That is an album or a song, not a playlist. Search for the album instead.", http.StatusUnprocessableEntity)
+	case errors.As(err, &rejected):
+		s.log.Info().Msg(fmt.Sprintf("%s: %s", what, rejected))
+		http.Error(w, rejected.Message, http.StatusUnprocessableEntity)
+	case errors.Is(err, soulsync.ErrNotConfigured):
+		http.Error(w, "Playlist requests are not enabled", http.StatusForbidden)
+	case errors.Is(err, soulsync.ErrUnavailable), errors.Is(err, soulsync.ErrBusy):
+		s.log.Warn().Err(err).Msg(what + " failed: SoulSync is unavailable")
+		http.Error(w, "The playlist service is unavailable, try again later", http.StatusServiceUnavailable)
+	default:
+		return false
+	}
+	return true
+}

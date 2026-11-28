@@ -34,14 +34,34 @@ type Person struct {
 	Name string `json:"name"`
 }
 
+// Kind of request: an album goes to Lidarr, a playlist to SoulSync.
+type Kind string
+
+const (
+	KindAlbum    Kind = "album"
+	KindPlaylist Kind = "playlist"
+)
+
+// PlaylistPrefix starts the AlbumID of a playlist request: "playlist:<source>:<key>".
+const PlaylistPrefix = "playlist:"
+
 // Record is one request.
 type Record struct {
 	ID       int64  `json:"id"`
-	AlbumID  string `json:"albumId"`  // MusicBrainz release-group ID
+	Kind     Kind   `json:"kind"`
+	AlbumID  string `json:"albumId"`  // MusicBrainz release-group ID; for a playlist, PlaylistPrefix + source + ":" + key
 	ArtistID string `json:"artistId"` // the artist's MusicBrainz ID, as the album's card carried it
-	Title    string `json:"title"`
-	Artist   string `json:"artist"`
+	Title    string `json:"title"`    // a playlist's name
+	Artist   string `json:"artist"`   // a playlist's owner
 	State    State  `json:"state"`
+
+	// Playlists only: the source and link as pasted, what SoulSync read from it, and
+	// the mirrored playlist's ID in SoulSync once approved.
+	Source string `json:"source,omitempty"`
+	Link   string `json:"link,omitempty"`
+	Image  string `json:"image,omitempty"`
+	Tracks int    `json:"tracks,omitempty"`
+	Target string `json:"-"`
 
 	Requester     Person     `json:"requester"`
 	DecidedBy     *Person    `json:"decidedBy,omitempty"`
@@ -60,7 +80,8 @@ var (
 )
 
 const columns = `id, album_id, artist_id, title, artist, state, requester_sub, requester_name,
-	decided_by_sub, decided_by_name, decided_at, auto, decline_reason, lidarr_result, created_at`
+	decided_by_sub, decided_by_name, decided_at, auto, decline_reason, lidarr_result, created_at,
+	kind, source, link, image, track_count, target`
 
 // Store is the requests table.
 type Store struct {
@@ -76,7 +97,8 @@ func scan(row interface{ Scan(...any) error }) (Record, error) {
 	var decidedBySub, decidedByName string
 	var decidedAt, createdAt int64
 	if err := row.Scan(&r.ID, &r.AlbumID, &r.ArtistID, &r.Title, &r.Artist, &r.State, &r.Requester.Sub, &r.Requester.Name,
-		&decidedBySub, &decidedByName, &decidedAt, &r.AutoApproved, &r.DeclineReason, &r.LidarrResult, &createdAt); err != nil {
+		&decidedBySub, &decidedByName, &decidedAt, &r.AutoApproved, &r.DeclineReason, &r.LidarrResult, &createdAt,
+		&r.Kind, &r.Source, &r.Link, &r.Image, &r.Tracks, &r.Target); err != nil {
 		return Record{}, err
 	}
 	r.CreatedAt = time.Unix(createdAt, 0).UTC()
@@ -187,11 +209,41 @@ func (s *Store) CreatePending(albumID, artistID, title, artist string, by Person
 	return rec, false, err
 }
 
+// CreatePendingPlaylist adds a pending playlist request, like CreatePending.
+func (s *Store) CreatePendingPlaylist(p PlaylistAsk, by Person) (rec Record, created bool, err error) {
+	key := p.key()
+	res, err := s.db.Exec(`INSERT INTO requests (kind, album_id, title, artist, source, link, image, track_count, state, requester_sub, requester_name, created_at)
+		VALUES ('playlist', ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+		ON CONFLICT DO NOTHING`, key, clip(p.Name, maxText), clip(p.Owner, maxText), p.Source, clip(p.Link, maxLink), clip(p.Image, maxLink), p.Tracks,
+		by.Sub, clip(by.Name, maxText), s.now().Unix())
+	if err != nil {
+		return Record{}, false, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		id, err := res.LastInsertId()
+		if err != nil {
+			return Record{}, false, err
+		}
+		rec, err = s.Get(id)
+		return rec, true, err
+	}
+	rec, found, err := s.PendingFor(key)
+	if err == nil && !found {
+		err = errors.New("requests: a request conflicted but none is pending")
+	}
+	return rec, false, err
+}
+
 // Approve marks a pending request approved. It fails with ErrNotPending if it was
 // decided in the meantime, so two approvers cannot both win.
 func (s *Store) Approve(id int64, by Person, lidarrResult string, auto bool) (Record, error) {
-	res, err := s.db.Exec(`UPDATE requests SET state = 'approved', decided_by_sub = ?, decided_by_name = ?, decided_at = ?, auto = ?, lidarr_result = ?
-		WHERE id = ? AND state = 'pending'`, by.Sub, clip(by.Name, maxText), s.now().Unix(), auto, lidarrResult, id)
+	return s.ApproveTo(id, by, lidarrResult, auto, "")
+}
+
+// ApproveTo is Approve that also records where it went: a playlist's ID in SoulSync.
+func (s *Store) ApproveTo(id int64, by Person, result string, auto bool, target string) (Record, error) {
+	res, err := s.db.Exec(`UPDATE requests SET state = 'approved', decided_by_sub = ?, decided_by_name = ?, decided_at = ?, auto = ?, lidarr_result = ?, target = ?
+		WHERE id = ? AND state = 'pending'`, by.Sub, clip(by.Name, maxText), s.now().Unix(), auto, result, target, id)
 	return s.decided(res, err, id)
 }
 
@@ -290,6 +342,7 @@ func (s *Store) MarkAvailableNotified(id int64) error {
 const (
 	maxText   = 300 // a title, an artist or a name
 	maxReason = 500
+	maxLink   = 2000
 )
 
 // CleanReason trims a decline reason, drops control characters and cuts it to a
