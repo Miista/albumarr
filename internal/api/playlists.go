@@ -17,9 +17,8 @@ type playlistLink struct {
 	ID     string `json:"id"`
 }
 
-// previewTracks is how many tracks the preview lists; the count says how many there are.
-const previewTracks = 8
-
+// handlePlaylistPreview sends every track: the page lists the first few and shows the
+// rest when asked, without asking SoulSync to read the playlist again.
 func (s *Server) handlePlaylistPreview(w http.ResponseWriter, r *http.Request) {
 	if s.lists == nil {
 		http.NotFound(w, r)
@@ -41,11 +40,8 @@ func (s *Server) handlePlaylistPreview(w http.ResponseWriter, r *http.Request) {
 		Title  string `json:"title"`
 		Artist string `json:"artist"`
 	}
-	tracks := []track{}
-	for i, t := range pl.Tracks {
-		if i == previewTracks {
-			break
-		}
+	tracks := make([]track, 0, len(pl.Tracks))
+	for _, t := range pl.Tracks {
 		tracks = append(tracks, track{Title: t.TrackName, Artist: t.ArtistName})
 	}
 	out := map[string]any{

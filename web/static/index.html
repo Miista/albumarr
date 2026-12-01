@@ -150,14 +150,17 @@
         <div class="sheet-tracks" v-if="pl?.tracks?.length">
           <div class="tracks-head">
             <h3>Tracks</h3>
-            <span class="faint" v-if="pl?.trackCount > pl?.tracks?.length">The first {{ pl?.tracks?.length }} of {{ pl?.trackCount }}</span>
+            <span class="faint" v-if="plHidden() > 0">The first {{ plTracks().length }} of {{ pl?.tracks?.length }}</span>
           </div>
           <ol class="tracklist">
-            <li v-for="(t, i) in (pl?.tracks || [])" :key="i">
+            <li v-for="(t, i) in plTracks()" :key="i">
               <span class="num">{{ i + 1 }}</span>
               <span class="name">{{ t.title }}<span class="faint" v-if="t.artist"> · {{ t.artist }}</span></span>
             </li>
           </ol>
+          <div class="more" v-if="plHidden() > 0">
+            <button type="button" class="btn" @click="plAll = true">Show all {{ pl?.tracks?.length }}</button>
+          </div>
         </div>
       </div>
     </section>

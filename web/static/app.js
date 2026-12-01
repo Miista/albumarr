@@ -11,6 +11,7 @@ const STATUS_LABELS = {
 const DEBOUNCE_MS = 600;
 const SWIPE_W = 96; // how far a row slides to show its Delete button
 const MIN_QUERY = 2;
+const PLAYLIST_FIRST = 50; // tracks a playlist preview lists before "Show all"
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // LINK is something pasted rather than typed: an address, or Apple's itunes:/applemusic: URIs.
 // What kind of link it is, is SoulSync's own detection's to say (vendor/soulsync-url-detect.js).
@@ -97,6 +98,7 @@ function App() {
     // a pasted playlist link: what SoulSync read from it, and asking for it
     linkMode: false, // the search box holds a link, so it shows a playlist, not search results
     pl: null, // POST /api/playlist/preview
+    plAll: false, // the whole track list is shown, not just the first PLAYLIST_FIRST
     plLink: null, // what the link detection made of the link, sent again with the request
     plLoading: false,
     plError: '',
@@ -881,6 +883,7 @@ function App() {
     // found by searching, and requested from Lidarr.
     async previewPlaylist(q, mine) {
       this.pl = null;
+      this.plAll = false;
       this.plLink = null;
       this.plError = '';
       this.plNote = '';
@@ -934,6 +937,16 @@ function App() {
 
     sourceLabel(source) {
       return SoulSyncURLDetect.DETECTED_SOURCE_SERVICE_LABELS[source] || source;
+    },
+
+    // plTracks is the part of the playlist's track list the preview shows.
+    plTracks() {
+      const tracks = this.pl?.tracks || [];
+      return this.plAll ? tracks : tracks.slice(0, PLAYLIST_FIRST);
+    },
+
+    plHidden() {
+      return (this.pl?.tracks?.length || 0) - this.plTracks().length;
     },
 
     // replaceQuery keeps the search in the URL without touching an open album's hash.
