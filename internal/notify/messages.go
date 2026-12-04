@@ -58,17 +58,10 @@ func Compose(e Event, who Audience, appURL string, poster bool) Message {
 			m.Body += "\nReason: " + r.DeclineReason
 		}
 		m.Click = link(appURL, "#/requests")
-	case Available:
-		m.Title = "Available: " + r.Subject()
-		m.Body = artist + "\nEvery track is in your library."
-		if who == Shared {
-			m.Body = artist + "\nEvery track is in the library. Requested by " + r.Requester.Name + "."
-		}
-		m.Click = albumLink(appURL, r)
 	case Failed:
 		// It stands for the approval as well, so it says that first.
-		m.Title = "Approved, but it could not be started: " + r.Subject()
-		m.Body = artist + "\nIt was approved, but starting it failed, so it will not begin by itself."
+		m.Title = "Approved, starting later: " + r.Subject()
+		m.Body = artist + "\nIt was approved and is in SoulSync, which was busy, so it starts with SoulSync's next run."
 		m.Click = albumLink(appURL, r)
 	}
 	if rg := r.ReleaseGroup(); poster && rg != "" {

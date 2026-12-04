@@ -218,6 +218,7 @@ var routes = []struct {
 }{
 	{"GET", "/api/search?q=radiohead", "", auth.User},
 	{"GET", "/api/album/" + id1, "", auth.User},
+	{"GET", "/api/library/owned?ids=" + id1, "", auth.User},
 	{"GET", "/api/cover/" + id1, "", auth.User},
 	{"POST", "/api/album/" + id1 + "/request", requestBody, auth.User},
 	{"GET", "/api/requests", "", auth.User},
@@ -227,9 +228,6 @@ var routes = []struct {
 	{"POST", "/api/requests/1/approve", "", auth.Approver},
 	{"POST", "/api/requests/1/decline", `{"reason":"no"}`, auth.Approver},
 	{"DELETE", "/api/requests/1", "", auth.User},
-	{"GET", "/api/settings", "", auth.Admin},
-	{"POST", "/api/settings", `{"lidarr":{"url":"http://x:1"}}`, auth.Admin},
-	{"POST", "/api/settings/test", `{"url":"http://x:1","api_key":"k"}`, auth.Admin},
 	{"GET", "/api/notifications", "", auth.Admin},
 	{"POST", "/api/notifications", `{"ntfy":{"topic":"approvers"}}`, auth.Admin},
 	{"POST", "/api/notifications/test", `{"url":"https://n.example","topic":"t"}`, auth.Admin},
@@ -248,7 +246,6 @@ type rig struct {
 	mux      *http.ServeMux
 	cat      *fakeCatalog
 	covers   *fakeCovers
-	settings *fakeSettings
 	users    *fakeUsers
 	requests *fakeRequests
 	issues   *fakeIssues
@@ -258,18 +255,18 @@ type rig struct {
 }
 
 func newRig(a Authenticator) *rig {
-	r := &rig{cat: &fakeCatalog{}, covers: &fakeCovers{data: []byte("img"), ct: "image/png"}, settings: &fakeSettings{}, users: &fakeUsers{},
+	r := &rig{cat: &fakeCatalog{}, covers: &fakeCovers{data: []byte("img"), ct: "image/png"}, users: &fakeUsers{},
 		requests: &fakeRequests{out: requests.Outcome{Result: "added"}}, issues: &fakeIssues{},
 		notifyA: &fakeNotifyAdmin{}, notifyU: &fakeNotifyUser{}, artists: &fakeArtists{}}
 	r.mux = http.NewServeMux()
-	New(r.cat, r.covers, r.settings, a, r.users, r.requests, r.issues, zerolog.Nop()).Notifications(r.notifyA, r.notifyU).Artists(r.artists).Routes(r.mux)
+	New(r.cat, r.covers, a, r.users, r.requests, r.issues, zerolog.Nop()).Notifications(r.notifyA, r.notifyU).Artists(r.artists).Routes(r.mux)
 	return r
 }
 
 // touched reports whether anything behind the handlers was reached.
 func (r *rig) touched() bool {
 	return r.cat.searchCalls+r.cat.detailCalls != 0 || r.requests.calls+r.requests.listCalls != 0 || r.artists.calls != 0 || r.covers.lastID != "" ||
-		len(r.settings.patches)+len(r.settings.testCalls)+r.settings.reads != 0 || r.users.calls+r.users.reads != 0 || r.issues.issueCalls+r.issues.freshCalls != 0 || len(r.notifyA.patches)+len(r.notifyA.tests)+r.notifyA.reads != 0 || len(r.notifyU.views)+len(r.notifyU.saves)+len(r.notifyU.tests) != 0
+		r.users.calls+r.users.reads != 0 || r.issues.issueCalls+r.issues.freshCalls != 0 || len(r.notifyA.patches)+len(r.notifyA.tests)+r.notifyA.reads != 0 || len(r.notifyU.views)+len(r.notifyU.saves)+len(r.notifyU.tests) != 0
 }
 
 func call(r *rig, method, path, body string) *httptest.ResponseRecorder {
@@ -343,15 +340,13 @@ func TestHealthzNeedsNoOneToBeSignedIn(t *testing.T) {
 
 func TestMeTellsEveryoneWhoTheyAreAndLeaksNothingToAnOutsider(t *testing.T) {
 	rg := newRig(as(auth.Approver))
-	rg.settings.view.Configured, rg.settings.view.RequestsEnabled = true, true
 	rec := call(rg, "GET", "/api/me", "")
-	for _, want := range []string{`"role":"approver"`, `"sub":"sub-approver"`, `"requests_enabled":true`, `"lidarr_configured":true`} {
+	for _, want := range []string{`"role":"approver"`, `"sub":"sub-approver"`, `"requests_enabled":false`, `"playlists_enabled":false`} {
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("%d %s lacks %s", rec.Code, rec.Body, want)
 		}
 	}
 	rg = newRig(as(auth.None))
-	rg.settings.view.Configured = true
 	rec = call(rg, "GET", "/api/me", "")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"role":"none"`) {
 		t.Errorf("someone turned away still needs to be told so: %d %s", rec.Code, rec.Body)
@@ -361,17 +356,6 @@ func TestMeTellsEveryoneWhoTheyAreAndLeaksNothingToAnOutsider(t *testing.T) {
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Error("who you are must not be cached")
-	}
-}
-
-func TestSettingsViewIsNeverSentToANonAdmin(t *testing.T) {
-	for _, role := range []auth.Role{auth.User, auth.Approver} {
-		rg := newRig(as(role))
-		rg.settings.view.Values.URL = "http://lidarr.internal:8686"
-		rec := call(rg, "GET", "/api/settings", "")
-		if rec.Code != 403 || strings.Contains(rec.Body.String(), "lidarr.internal") {
-			t.Errorf("%v: %d %s", role, rec.Code, rec.Body)
-		}
 	}
 }
 
@@ -465,20 +449,5 @@ func TestIssuesAreNeverShownToANonAdmin(t *testing.T) {
 		if rec.Code != 403 || strings.Contains(rec.Body.String(), "secret detail") {
 			t.Errorf("%v: %d %s", role, rec.Code, rec.Body)
 		}
-	}
-}
-
-func TestOnlyAnAdminIsToldWhereLidarrIsOpened(t *testing.T) {
-	for role, want := range map[auth.Role]bool{auth.User: false, auth.Approver: false, auth.Admin: true} {
-		rg := newRig(as(role))
-		rg.settings.view.Values.WebURL = "https://lidarr.example.com"
-		body := call(rg, "GET", "/api/me", "").Body.String()
-		if got := strings.Contains(body, "lidarr_web_url") && strings.Contains(body, "https://lidarr.example.com"); got != want {
-			t.Errorf("%v: %s", role, body)
-		}
-	}
-	rg := newRig(adminAuth())
-	if body := call(rg, "GET", "/api/me", "").Body.String(); strings.Contains(body, "lidarr_web_url") {
-		t.Errorf("no address set, so none is sent: %s", body)
 	}
 }

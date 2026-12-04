@@ -12,6 +12,7 @@ import (
 	"github.com/Miista/albumarr/internal/auth"
 	"github.com/Miista/albumarr/internal/catalog"
 	"github.com/Miista/albumarr/internal/db"
+	"github.com/Miista/albumarr/internal/soulsync"
 )
 
 const (
@@ -23,37 +24,68 @@ const (
 // artist1 is the artist ID the cards in these tests carry.
 const artist1 = "a74b1b7f-71a5-4011-9441-d0b5e4122711"
 
+// fakeCatalog is everything an album request touches: the catalog that reads
+// the album (Albums), SoulSync that takes it (Playlists), and the profile links,
+// where everyone is profile 1.
 type fakeCatalog struct {
 	mu        sync.Mutex
-	enabled   bool
-	wanted    bool // would a request change anything in Lidarr
-	wantedErr error
-	result    catalog.RequestResult
-	reqErr    error
-	requested []string // album IDs sent to Lidarr
-	artists   []string // and the artist ID each was sent with
+	enabled   bool                  // SoulSync is configured
+	wanted    bool                  // false: SoulSync says the album is already in the library
+	wantedErr error                 // the album's details cannot be read
+	title     string                // the album as the catalog has it
+	artist    string                //
+	result    catalog.RequestResult // what approving does: added, or added_unsearched (SoulSync busy)
+	reqErr    error                 // SoulSync refuses the wish
+	requested []string              // album IDs put on a wishlist
+	wishes    []soulsync.Wish       // and what was put there
 	asked     atomic.Int32
 }
 
 func newFake() *fakeCatalog {
-	return &fakeCatalog{enabled: true, wanted: true, result: catalog.RequestAdded}
+	return &fakeCatalog{enabled: true, wanted: true, title: "OK Computer", artist: "Radiohead", result: catalog.RequestAdded}
 }
 
-func (f *fakeCatalog) RequestsEnabled() bool { return f.enabled }
-func (f *fakeCatalog) Wanted(context.Context, string) (bool, error) {
+// Detail is the catalog's album: two tracks, owned or not.
+func (f *fakeCatalog) Detail(_ context.Context, id string) (catalog.Detail, error) {
 	f.asked.Add(1)
-	return f.wanted, f.wantedErr
+	if f.wantedErr != nil {
+		return catalog.Detail{}, f.wantedErr
+	}
+	d := catalog.Detail{MetadataOK: true, Released: "1997-05-21"}
+	d.ID, d.Title, d.Artist, d.ArtistID, d.Type = id, f.title, f.artist, artist1, "Album"
+	d.Tracks = catalog.TrackList{Source: catalog.SourceEdition, Tracks: []catalog.Track{
+		{Disc: 1, Number: "1", Title: "Airbag", Recording: "11111111-0000-4000-8000-000000000001"},
+		{Disc: 1, Number: "2", Title: "Paranoid Android", Recording: "11111111-0000-4000-8000-000000000002"},
+	}}
+	if !f.wanted {
+		d.Status = catalog.StatusAvailable
+	}
+	return d, nil
 }
-func (f *fakeCatalog) Request(_ context.Context, album, artist string) (catalog.RequestResult, error) {
+
+func (f *fakeCatalog) Enabled() bool { return f.enabled }
+func (f *fakeCatalog) Resolve(context.Context, string, string, string) (soulsync.Playlist, error) {
+	return soulsync.Playlist{}, soulsync.ErrBadLink
+}
+func (f *fakeCatalog) Profiles(context.Context) ([]soulsync.Profile, error) { return nil, nil }
+func (f *fakeCatalog) Add(context.Context, soulsync.Playlist, int64) (string, error) {
+	return "", soulsync.ErrBadLink
+}
+func (f *fakeCatalog) AddWish(_ context.Context, _ int64, w soulsync.Wish) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.reqErr != nil {
-		return "", f.reqErr
+		return f.reqErr
 	}
-	f.requested = append(f.requested, album)
-	f.artists = append(f.artists, artist)
-	return f.result, nil
+	f.requested = append(f.requested, w.AlbumID)
+	f.wishes = append(f.wishes, w)
+	if f.result == catalog.RequestAddedUnsearched {
+		return soulsync.ErrBusy
+	}
+	return nil
 }
+func (f *fakeCatalog) SoulSyncProfile(string) (int64, bool)    { return 1, true }
+func (f *fakeCatalog) SetSoulSyncProfile(string, *int64) error { return nil }
 func (f *fakeCatalog) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -84,7 +116,10 @@ func rig(t *testing.T) (*Service, *fakeCatalog, *db.DB) {
 	}
 	t.Cleanup(func() { d.Close() })
 	f := newFake()
-	return NewService(NewStore(d), f), f, d
+	s := NewService(NewStore(d))
+	s.SetPlaylists(f, f)
+	s.SetAlbums(f)
+	return s, f, d
 }
 
 func submit(t *testing.T, s *Service, who auth.Principal, id string) Outcome {
@@ -175,17 +210,12 @@ func TestSubmitRefusals(t *testing.T) {
 		ask   Ask
 		want  error
 	}{
-		"requesting is off":          {func(f *fakeCatalog) { f.enabled = false }, alice, good, catalog.ErrRequestsDisabled},
-		"an invalid album id":        {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.AlbumID = "../../etc/passwd" }), catalog.ErrInvalidID},
-		"an empty album id":          {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.AlbumID = "" }), catalog.ErrInvalidID},
-		"an invalid artist id":       {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.ArtistID = "x; DROP TABLE" }), catalog.ErrInvalidID},
-		"an empty artist id":         {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.ArtistID = "" }), catalog.ErrInvalidID},
-		"no title":                   {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.Title = "" }), ErrBadInput},
-		"a title of only spaces":     {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.Title = "  \n\t " }), ErrBadInput},
-		"no artist":                  {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.Artist = "" }), ErrBadInput},
-		"someone with no access":     {func(*fakeCatalog) {}, p(auth.None, "eve"), good, ErrForbidden},
-		"Lidarr cannot be asked":     {func(f *fakeCatalog) { f.wantedErr = catalog.ErrUnavailable }, alice, good, catalog.ErrUnavailable},
-		"Lidarr refuses an approver": {func(f *fakeCatalog) { f.reqErr = catalog.ErrUnavailable }, anna, good, catalog.ErrUnavailable},
+		"no SoulSync":                  {func(f *fakeCatalog) { f.enabled = false }, alice, good, catalog.ErrRequestsDisabled},
+		"an invalid album id":          {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.AlbumID = "../../etc/passwd" }), catalog.ErrInvalidID},
+		"an empty album id":            {func(*fakeCatalog) {}, alice, with(func(a *Ask) { a.AlbumID = "" }), catalog.ErrInvalidID},
+		"someone with no access":       {func(*fakeCatalog) {}, p(auth.None, "eve"), good, ErrForbidden},
+		"the album cannot be read":     {func(f *fakeCatalog) { f.wantedErr = catalog.ErrUnavailable }, alice, good, catalog.ErrUnavailable},
+		"SoulSync refuses an approver": {func(f *fakeCatalog) { f.reqErr = soulsync.ErrUnavailable }, anna, good, soulsync.ErrUnavailable},
 	} {
 		s, f, d := rig(t)
 		tc.setup(f)
@@ -193,7 +223,7 @@ func TestSubmitRefusals(t *testing.T) {
 		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
-		if name != "Lidarr refuses an approver" {
+		if name != "SoulSync refuses an approver" {
 			if n := count(t, d, "1=1"); n != 0 {
 				t.Errorf("%s: %d records written for a refused request", name, n)
 			}
@@ -201,32 +231,30 @@ func TestSubmitRefusals(t *testing.T) {
 	}
 }
 
-func TestTheArtistIDTheRequestCarriedIsWhatApprovalSends(t *testing.T) {
+func TestApprovalPutsEveryTrackOnTheRequestersWishlist(t *testing.T) {
 	s, f, _ := rig(t)
-	other := "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
+	// The page's names and artist are not used: the catalog's are.
 	ask := askFor(album1)
-	ask.ArtistID = other
+	ask.Title, ask.ArtistID = "Forged", "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
 	o, err := s.Submit(context.Background(), alice, ask)
-	if err != nil || o.Record.ArtistID != other {
-		t.Fatalf("%+v %v: the record must keep the artist ID", o, err)
+	if err != nil || o.Record.Title != "OK Computer" || o.Record.ArtistID != artist1 || o.Record.Kind != KindAlbum || o.Record.Tracks != 2 {
+		t.Fatalf("%+v %v", o.Record, err)
 	}
 	if f.calls() != 0 {
-		t.Fatal("nothing reaches Lidarr until approved")
+		t.Fatal("nothing reaches SoulSync until approved")
 	}
-	// Approval has only the record: it must use the stored artist ID.
 	if _, err := s.Approve(context.Background(), anna, o.Record.ID); err != nil {
 		t.Fatal(err)
 	}
-	if f.calls() != 1 || f.artists[0] != other || f.requested[0] != album1 {
-		t.Errorf("Lidarr was sent album %v with artist %v, want %s with %s", f.requested, f.artists, album1, other)
+	if f.calls() != 1 || f.requested[0] != album1 || len(f.wishes[0].Tracks) != 2 || f.wishes[0].Album != "OK Computer" {
+		t.Errorf("SoulSync got %+v", f.wishes)
 	}
 }
 
-func TestTheNamesAreCleanedAndCutBeforeTheyAreStored(t *testing.T) {
-	s, _, _ := rig(t)
-	ask := askFor(album1)
-	ask.Title, ask.Artist = "  OK\x00 Comp\x07uter \n", strings.Repeat("é", 500)
-	o, err := s.Submit(context.Background(), alice, ask)
+func TestTheCatalogsNamesAreCleanedAndCutBeforeTheyAreStored(t *testing.T) {
+	s, f, _ := rig(t)
+	f.title, f.artist = "  OK\x00 Comp\x07uter \n", strings.Repeat("é", 500)
+	o, err := s.Submit(context.Background(), alice, askFor(album1))
 	if err != nil || o.Record.Title != "OK Computer" || len([]rune(o.Record.Artist)) != maxText {
 		t.Errorf("%q / %d runes: %v", o.Record.Title, len([]rune(o.Record.Artist)), err)
 	}
@@ -396,10 +424,9 @@ func truncate(s string) string {
 }
 
 func TestTextWithSQLCharactersIsStoredVerbatim(t *testing.T) {
-	s, _, d := rig(t)
-	ask := askFor(album1)
-	ask.Title, ask.Artist = "Robert'); DROP TABLE requests;--", "<script>alert(1)</script>"
-	o, err := s.Submit(context.Background(), p(auth.User, "O'Brien"), ask)
+	s, f, d := rig(t)
+	f.title, f.artist = "Robert'); DROP TABLE requests;--", "<script>alert(1)</script>"
+	o, err := s.Submit(context.Background(), p(auth.User, "O'Brien"), askFor(album1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,55 +746,6 @@ func TestTheFlowWorksWithNoObserver(t *testing.T) {
 	}
 	s.SetObserver(nil)
 	submit(t, s, anna, album2)
-}
-
-// --- the availability check's query ---
-
-func TestAwaitingAvailabilityIsApprovedUnannouncedAndRecentOldestFirst(t *testing.T) {
-	s, _, d := rig(t)
-	st := s.Store()
-	clock := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
-	st.now = func() time.Time { return clock }
-	mk := func(album string, decide func(Record)) Record {
-		r, _, _ := st.CreatePending(album, artist1, "t", "a", Person{Sub: "s", Name: "n"})
-		decide(r)
-		return r
-	}
-	old := mk("11111111-1111-4111-8111-111111111111", func(r Record) { st.Approve(r.ID, Person{Sub: "a"}, "added", false) })
-	clock = clock.Add(2 * time.Hour)
-	recent := mk("22222222-2222-4222-8222-222222222222", func(r Record) { st.Approve(r.ID, Person{Sub: "a"}, "added", false) })
-	mk("33333333-3333-4333-8333-333333333333", func(r Record) { st.Decline(r.ID, Person{Sub: "a"}, "no") })
-	mk("44444444-4444-4444-8444-444444444444", func(r Record) {}) // pending
-	announced := mk("55555555-5555-4555-8555-555555555555", func(r Record) { st.Approve(r.ID, Person{Sub: "a"}, "added", false) })
-	st.MarkAvailableNotified(announced.ID)
-
-	got, err := st.AwaitingAvailability(0, 10)
-	if err != nil || len(got) != 2 || got[0].ID != old.ID || got[1].ID != recent.ID {
-		t.Fatalf("%v %v: approved, not yet announced, oldest first", ids(got), err)
-	}
-	since := time.Date(2026, 10, 12, 10, 0, 0, 0, time.UTC).Unix()
-	if got, _ := st.AwaitingAvailability(since, 10); len(got) != 1 || got[0].ID != recent.ID {
-		t.Errorf("only the request decided at 11:00 is after a 10:00 cutoff, not the one decided at 09:00: %v", ids(got))
-	}
-	if got, _ := st.AwaitingAvailability(clock.Unix()+1, 10); len(got) != 0 {
-		t.Errorf("nothing was decided after the last decision: %v", ids(got))
-	}
-	if got, _ := st.AwaitingAvailability(0, 1); len(got) != 1 {
-		t.Errorf("the limit is honoured: %v", ids(got))
-	}
-	st.MarkAvailableNotified(old.ID)
-	if got, _ := st.AwaitingAvailability(0, 10); len(got) != 1 || got[0].ID != recent.ID {
-		t.Errorf("an announced request is not offered again: %v", ids(got))
-	}
-	d.Close()
-}
-
-func ids(l []Record) []int64 {
-	var out []int64
-	for _, r := range l {
-		out = append(out, r.ID)
-	}
-	return out
 }
 
 func TestLastApprovedIsTheNewestApprovalOfThatAlbumOnly(t *testing.T) {

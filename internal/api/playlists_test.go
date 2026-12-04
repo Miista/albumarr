@@ -56,7 +56,7 @@ func (f *fakePlaylists) SubmitPlaylist(context.Context, auth.Principal, string, 
 func TestRequestingTracksPassesOnlyTheIDs(t *testing.T) {
 	pl := &fakePlaylists{}
 	mux := http.NewServeMux()
-	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
+	New(&fakeCatalog{}, &fakeCovers{}, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
 		Playlists(pl).Routes(mux)
 	const id = "b1392450-e666-3926-a536-22c65f834433"
 
@@ -89,7 +89,7 @@ func TestLinkingAPersonToASoulSyncProfile(t *testing.T) {
 	}}
 	pl := &fakePlaylists{profiles: []soulsync.Profile{{ID: 1, Name: "søren"}, {ID: 2, Name: "Cindy"}}}
 	mux := http.NewServeMux()
-	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, adminAuth(), u, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
+	New(&fakeCatalog{}, &fakeCovers{}, adminAuth(), u, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
 		Playlists(pl).Routes(mux)
 
 	// The list says which profile each unlinked person's name would pick; Kim is
@@ -140,7 +140,7 @@ func TestPlaylistPreviewSendsEveryTrack(t *testing.T) {
 		pl.Tracks = append(pl.Tracks, soulsync.Track{TrackName: fmt.Sprintf("Song %d", i), ArtistName: "Someone"})
 	}
 	mux := http.NewServeMux()
-	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
+	New(&fakeCatalog{}, &fakeCovers{}, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
 		Playlists(&fakePlaylists{pl: pl}).Routes(mux)
 
 	rec := postBody(mux, "/api/playlist/preview", `{"source":"spotify_public","url":"https://open.spotify.com/playlist/x"}`, sameOrigin)

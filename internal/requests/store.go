@@ -294,20 +294,31 @@ func TracksKey(albumID string, recordings []string) string {
 	return TracksPrefix + albumID + ":" + hex.EncodeToString(sum[:8])
 }
 
-// CreatePendingTracks adds a pending track request, like CreatePending.
+// CreatePendingTracks adds a pending request for some tracks of an album, like
+// CreatePending. Its key names the set of tracks (TracksKey).
 func (s *Store) CreatePendingTracks(w soulsync.Wish, by Person) (rec Record, created bool, err error) {
 	ids := make([]string, len(w.Tracks))
 	for i, t := range w.Tracks {
 		ids[i] = t.Recording
 	}
-	key := TracksKey(w.AlbumID, ids)
+	return s.createWish(KindTracks, TracksKey(w.AlbumID, ids), "", w, by)
+}
+
+// CreatePendingAlbum adds a pending request for a whole album, like
+// CreatePending: keyed by the album's own ID, so it is the album's one pending
+// request, with its track list kept for the approval.
+func (s *Store) CreatePendingAlbum(w soulsync.Wish, artistID string, by Person) (rec Record, created bool, err error) {
+	return s.createWish(KindAlbum, w.AlbumID, artistID, w, by)
+}
+
+func (s *Store) createWish(kind Kind, key, artistID string, w soulsync.Wish, by Person) (rec Record, created bool, err error) {
 	items, err := json.Marshal(w)
 	if err != nil {
 		return Record{}, false, err
 	}
-	res, err := s.db.Exec(`INSERT INTO requests (kind, album_id, title, artist, track_count, items, state, requester_sub, requester_name, created_at)
-		VALUES ('tracks', ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-		ON CONFLICT DO NOTHING`, key, clip(w.Album, maxText), clip(w.AlbumArtist, maxText), len(w.Tracks), string(items),
+	res, err := s.db.Exec(`INSERT INTO requests (kind, album_id, artist_id, title, artist, track_count, items, state, requester_sub, requester_name, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+		ON CONFLICT DO NOTHING`, string(kind), key, artistID, clip(w.Album, maxText), clip(w.AlbumArtist, maxText), len(w.Tracks), string(items),
 		by.Sub, clip(by.Name, maxText), s.now().Unix())
 	if err != nil {
 		return Record{}, false, err
@@ -403,33 +414,6 @@ func (s *Store) List(f Filter) ([]Record, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-// AwaitingAvailability returns approved requests nobody has been told are available
-// yet, decided since the given time, oldest first. It is what the availability
-// check works through.
-func (s *Store) AwaitingAvailability(decidedSince int64, limit int) ([]Record, error) {
-	rows, err := s.db.Query(`SELECT `+columns+` FROM requests WHERE state = 'approved' AND available_notified = 0 AND decided_at >= ? ORDER BY decided_at ASC, id ASC LIMIT ?`, decidedSince, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Record
-	for rows.Next() {
-		r, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// MarkAvailableNotified records that the requester has been told the album is
-// available, so it is told once.
-func (s *Store) MarkAvailableNotified(id int64) error {
-	_, err := s.db.Exec(`UPDATE requests SET available_notified = 1 WHERE id = ?`, id)
-	return err
 }
 
 const (

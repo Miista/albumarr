@@ -29,9 +29,7 @@ func TestEveryEventReadsRightForEachAudience(t *testing.T) {
 		{"approved on the shared channel", Event{Type: Approved, Request: rec(), Actor: anna}, Shared, "Approved: OK Computer", []string{"anna approved alice's request"}},
 		{"declined to the requester", Event{Type: Declined, Request: withReason("Already own it"), Actor: anna}, Requester, "Declined: OK Computer", []string{"anna declined it", "Reason: Already own it"}},
 		{"declined on the shared channel", Event{Type: Declined, Request: withReason(""), Actor: anna}, Shared, "Declined: OK Computer", []string{"anna declined alice's request"}},
-		{"available to the requester", Event{Type: Available, Request: rec()}, Requester, "Available: OK Computer", []string{"Every track is in your library"}},
-		{"available on the shared channel", Event{Type: Available, Request: rec()}, Shared, "Available: OK Computer", []string{"Requested by alice"}},
-		{"failed", Event{Type: Failed, Request: rec()}, Requester, "Approved, but it could not be started: OK Computer", []string{"starting it failed"}},
+		{"failed", Event{Type: Failed, Request: rec()}, Requester, "Approved, starting later: OK Computer", []string{"next run"}},
 	} {
 		m := Compose(tc.e, tc.who, "http://albumarr.example:8768", false)
 		if m.Title != tc.title {
@@ -53,10 +51,10 @@ func withReason(s string) requests.Record { r := rec(); r.DeclineReason = s; ret
 func TestLinksPointWhereTheEventIsAndAreLeftOutWithoutAnAppAddress(t *testing.T) {
 	const app = "http://albumarr.example:8768/"
 	for typ, want := range map[Type]string{
-		Pending:   "http://albumarr.example:8768/#/approvals",
-		Approved:  "http://albumarr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
-		Available: "http://albumarr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
-		Declined:  "http://albumarr.example:8768/#/requests",
+		Pending:  "http://albumarr.example:8768/#/approvals",
+		Approved: "http://albumarr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
+		Failed:   "http://albumarr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
+		Declined: "http://albumarr.example:8768/#/requests",
 	} {
 		if got := Compose(Event{Type: typ, Request: rec()}, Shared, app, false).Click; got != want {
 			t.Errorf("%s: click %q, want %q", typ, got, want)

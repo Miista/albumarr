@@ -17,23 +17,22 @@ const (
 	Pending Type = "pending"
 	// AutoApproved: an approver's or admin's own request went straight through. For the shared channel.
 	AutoApproved Type = "auto_approved"
-	// Approved: a request was approved and handed to Lidarr.
+	// Approved: a request was approved and handed to SoulSync.
 	Approved Type = "approved"
 	// Declined: a request was declined, with the approver's reason.
 	Declined Type = "declined"
-	// Available: Lidarr has every track of an approved album.
-	Available Type = "available"
-	// Failed: the album was approved and added to Lidarr but its search could not be
-	// started, so Lidarr will not look for it by itself. It stands for the approval,
-	// so someone who asked to hear about approvals hears about this too.
+	// Failed: the request was approved and is in SoulSync, but SoulSync could not
+	// start on it yet, so it waits for SoulSync's next run. It stands for the
+	// approval, so someone who asked to hear about approvals hears about this too.
 	Failed Type = "failed"
 )
 
 // All is every event the shared channel can be sent, in the order a page lists them.
-var All = []Type{Pending, AutoApproved, Approved, Declined, Available, Failed}
+// What happens after SoulSync has a request is SoulSync's to tell, not albumarr's.
+var All = []Type{Pending, AutoApproved, Approved, Declined, Failed}
 
 // ForRequesters is what a person can ask to hear about their own requests.
-var ForRequesters = []Type{Approved, Declined, Available, Failed}
+var ForRequesters = []Type{Approved, Declined, Failed}
 
 // Label is how a page names an event.
 func (t Type) Label() string {
@@ -46,10 +45,8 @@ func (t Type) Label() string {
 		return "A request was approved"
 	case Declined:
 		return "A request was declined"
-	case Available:
-		return "An approved album is available"
 	case Failed:
-		return "An approved album could not be started"
+		return "An approved request could not be started yet"
 	}
 	return string(t)
 }

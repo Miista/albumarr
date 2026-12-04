@@ -21,14 +21,16 @@ type fake struct {
 	mirrored map[string]any // the last /api/mirror-playlist body
 	runs     int
 	busy     bool
-	counts   map[string]int
 
 	wished     []map[string]any // each /api/v1/wishlist body
 	wishedFor  []string         // and the X-Profile-Id it came with
 	processed  int
 	processFor string
-	refuseWish bool                // answer an add with 409, nothing written
-	wishlist   map[string][]string // profile -> spotify_track_id of each row
+	refuseWish bool // answer an add with 409, nothing written
+
+	owned      map[string]bool // "name|artist" in the library
+	checks     int
+	checkFails bool // the library check's own failure: an empty answer, 200
 }
 
 func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -84,8 +86,28 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"success": true, "state": {"status": "running"}}`))
-	case r.Method == http.MethodGet && r.URL.Path == "/api/mirrored-playlists/42":
-		b, _ := json.Marshal(map[string]any{"id": 42, "status_counts": f.counts})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/enhanced-search/library-check":
+		// core/search/library_check.py: one bool per album, one dict per track, in
+		// order; on its own failure the route answers both lists empty, with a 200.
+		f.checks++
+		if f.checkFails {
+			_, _ = w.Write([]byte(`{"albums": [], "tracks": []}`))
+			return
+		}
+		var ask struct {
+			Albums []Named `json:"albums"`
+			Tracks []Named `json:"tracks"`
+		}
+		_ = json.Unmarshal(body, &ask)
+		albums := []bool{}
+		for _, a := range ask.Albums {
+			albums = append(albums, f.owned[a.Name+"|"+a.Artist])
+		}
+		tracks := []map[string]any{}
+		for _, t := range ask.Tracks {
+			tracks = append(tracks, map[string]any{"in_library": f.owned[t.Name+"|"+t.Artist], "in_wishlist": false})
+		}
+		b, _ := json.Marshal(map[string]any{"albums": albums, "tracks": tracks})
 		_, _ = w.Write(b)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wishlist":
 		// api/wishlist.py: 201 created, 409 nothing written.
@@ -107,21 +129,6 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"success": true, "data": {"started": true}, "error": null}`))
-	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wishlist":
-		// Two rows a page, to make the client page through.
-		rows := f.wishlist[r.Header.Get("X-Profile-Id")]
-		page := 1
-		if p := r.URL.Query().Get("page"); p != "" {
-			page = int(p[0] - '0')
-		}
-		pages := (len(rows) + 1) / 2
-		var out []map[string]any
-		for i := (page - 1) * 2; i < len(rows) && i < page*2; i++ {
-			out = append(out, map[string]any{"id": i + 1, "track_id": rows[i], "spotify_track_id": rows[i], "track_name": "x"})
-		}
-		b, _ := json.Marshal(map[string]any{"success": true, "data": map[string]any{"tracks": out},
-			"pagination": map[string]any{"page": page, "total_pages": max(pages, 1)}})
-		_, _ = w.Write(b)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/profiles":
 		// An admin's view (core/permissions.py profile_view_for): every field but
 		// no linked identity. The guest and a turned-off profile are listed too.
@@ -249,34 +256,38 @@ func TestProfilesLeavesOutTheGuestAndTurnedOffOnes(t *testing.T) {
 	}
 }
 
-func TestStatusIsCompleteWhenNothingIsOnItsWay(t *testing.T) {
-	c, f := rig(t)
-	for _, tc := range []struct {
-		counts map[string]int
-		want   bool
-	}{
-		{map[string]int{"unchecked": 2}, false},
-		{map[string]int{"in_library": 3, "wishlisted": 1}, false},
-		{map[string]int{"in_library": 3, "missing": 1}, false},
-		{map[string]int{"in_library": 38, "needs_match": 2}, true},
-		{map[string]int{"in_library": 4}, true},
-		{map[string]int{}, false},
-	} {
-		f.counts = tc.counts
-		st, err := c.Status(context.Background(), "42")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Complete() != tc.want {
-			t.Errorf("%v: complete = %v", tc.counts, st.Complete())
-		}
-	}
-}
-
 func TestAWrongKeyIsUnavailableNotRejected(t *testing.T) {
 	c, _ := rig(t)
 	c.key = "sk_wrong"
-	if _, err := c.Status(context.Background(), "42"); !errors.Is(err, ErrUnavailable) {
+	var rejected *RejectedError
+	if _, err := c.Profiles(context.Background()); !errors.Is(err, ErrUnavailable) || errors.As(err, &rejected) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestLibraryCheckAsksByNameAndAnswersInOrder(t *testing.T) {
+	c, f := rig(t)
+	f.owned = map[string]bool{"OK Computer|Radiohead": true, "Tinka|Burhan G": true}
+	albums, tracks, err := c.LibraryCheck(context.Background(),
+		[]Named{{Name: "Kid A", Artist: "Radiohead"}, {Name: "OK Computer", Artist: "Radiohead"}},
+		[]Named{{Name: "Tinka", Artist: "Burhan G"}, {Name: "Airbag", Artist: "Radiohead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(albums) != 2 || albums[0] || !albums[1] || len(tracks) != 2 || !tracks[0] || tracks[1] {
+		t.Errorf("albums %v tracks %v", albums, tracks)
+	}
+	if a, tr, err := c.LibraryCheck(context.Background(), nil, nil); err != nil || len(a) != 0 || len(tr) != 0 || f.checks != 1 {
+		t.Errorf("asking about nothing asks SoulSync nothing: %v %v %v, %d checks", a, tr, err, f.checks)
+	}
+}
+
+func TestAShortLibraryAnswerIsNoAnswer(t *testing.T) {
+	// SoulSync's route answers {"albums": [], "tracks": []} when its own check
+	// fails; that must not read as "none of it is in the library".
+	c, f := rig(t)
+	f.checkFails = true
+	if _, _, err := c.LibraryCheck(context.Background(), []Named{{Name: "x", Artist: "y"}}, nil); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -437,22 +448,6 @@ func TestAddWishNeedsAProfileAndTracks(t *testing.T) {
 	}
 	if len(f.wished) != 0 {
 		t.Error("nothing should reach SoulSync")
-	}
-}
-
-func TestWishingFindsTheTracksStillWaitingOnEveryPage(t *testing.T) {
-	c, f := rig(t)
-	f.wishlist = map[string][]string{
-		"2": {"other-1", "other-2", "other-3", "aaaaaaaa-0000-4000-8000-000000000019::Julemusik 2025", "other-4"},
-		"1": {"aaaaaaaa-0000-4000-8000-000000000001"},
-	}
-	got, err := c.Wishing(context.Background(), 2, []string{"aaaaaaaa-0000-4000-8000-000000000019", "aaaaaaaa-0000-4000-8000-000000000001"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Guld Jul is on page 2, under a second album's key; Tinka is on profile 1's list, not 2's.
-	if len(got) != 1 || !got["aaaaaaaa-0000-4000-8000-000000000019"] {
-		t.Errorf("waiting = %v", got)
 	}
 }
 

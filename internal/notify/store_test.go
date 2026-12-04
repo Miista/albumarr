@@ -117,11 +117,11 @@ func TestPrefsRoundTripAndAreOwnedBySomeone(t *testing.T) {
 	if _, found, err := s.Prefs("nobody"); found || err != nil {
 		t.Fatalf("%v %v", found, err)
 	}
-	if err := s.SetPrefs("alice", "alice-phone", []Type{Approved, Available}); err != nil {
+	if err := s.SetPrefs("alice", "alice-phone", []Type{Approved, Failed}); err != nil {
 		t.Fatal(err)
 	}
 	p, found, _ := s.Prefs("alice")
-	if !found || p.Topic != "alice-phone" || !reflect.DeepEqual(p.Types, []Type{Approved, Available}) || p.UpdatedAt.IsZero() {
+	if !found || p.Topic != "alice-phone" || !reflect.DeepEqual(p.Types, []Type{Approved, Failed}) || p.UpdatedAt.IsZero() {
 		t.Errorf("%+v", p)
 	}
 	if err := s.SetPrefs("alice", "alice-tablet", []Type{Declined}); err != nil {

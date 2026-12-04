@@ -80,13 +80,14 @@
       <p class="lede">Search for an album or an artist, and see what is already in the library.<span v-if="me?.playlists_enabled"> Or paste a playlist link to request the whole playlist.</span></p>
     </div>
 
-    <p class="banner" v-if="me && !me.lidarr_configured"><span v-if="me.role === 'admin'">Lidarr is not set up yet, so library status is not shown. <a href="#/settings" @click.prevent="go('settings')">Open settings</a></span><span v-else>Library status is not available yet. An admin needs to set things up.</span></p>
-    <p class="note-text" v-else-if="me && me.role === 'admin' && !me.requests_enabled">Requesting is off. Choose a root folder and profiles in <a href="#/settings" @click.prevent="go('settings')">settings</a> to turn it on.</p>
+    <p class="banner" v-if="me && me.role !== 'none' && !me.requests_enabled"><span v-if="me.role === 'admin'">SoulSync is not set up, so nothing can be requested and what is in the library is not shown. <a href="#/issues" @click.prevent="go('issues')">See Issues</a></span><span v-else>Requesting is not available yet. An admin needs to set things up.</span></p>
 
     <form class="search-box" @submit.prevent="search" role="search" v-if="!artist">
       <svg class="search-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.8"></circle><path d="M10.6 10.6L14 14"></path></svg>
-      <input class="input" type="search" v-model="query" @input="onInput" @keydown.escape="clear" :placeholder="me?.playlists_enabled ? 'Search albums or artists, or paste a playlist link…' : 'Search albums or artists…'" aria-label="Search albums or artists" autofocus autocomplete="off">
-      <button type="button" class="search-clear" v-if="query" @click="clear" aria-label="Clear search">
+      <input class="input" type="search" ref="q" v-model="query" @input="onInput" @keydown.escape="clear" :placeholder="me?.playlists_enabled ? 'Search albums or artists, or paste a playlist link…' : 'Search albums or artists…'" aria-label="Search albums or artists" autofocus autocomplete="off">
+      <!-- Pressing it must not take the focus from the field: on a phone that closes the
+           keyboard, and someone clearing the box is about to type again. -->
+      <button type="button" class="search-clear" v-if="query" @pointerdown.prevent @mousedown.prevent @click="clear(); $refs.q && $refs.q.focus()" aria-label="Clear search">
         <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 2l6 6M8 2L2 8"></path></svg>
       </button>
     </form>
@@ -179,7 +180,7 @@
     <div class="contents" v-if="artist">
       <p class="error-text" v-if="artistError" role="alert">{{ artistError }}</p>
       <div class="tabs group-tabs" role="tablist" v-if="artistGroups().length > 1">
-        <button type="button" role="tab" v-for="g in artistGroups()" :key="g.id" :aria-selected="artistGroup === g.id" :class="{ active: artistGroup === g.id }" @click="artistGroup = g.id">{{ g.label }}<span class="count">{{ g.n }}</span></button>
+        <button type="button" role="tab" v-for="g in artistGroups()" :key="g.id" :aria-selected="artistGroup === g.id" :class="{ active: artistGroup === g.id }" @click="artistGroup = g.id; if (artist.libraryOk) loadOwned(gridAlbums())">{{ g.label }}<span class="count">{{ g.n }}</span></button>
       </div>
       <p class="note-text" v-if="artist?.albums.length && !artist?.libraryOk">The library could not be checked, so availability is not shown.</p>
       <div class="empty" v-if="!artistLoading && !artistError && !artist?.albums.length">
@@ -210,7 +211,8 @@
           <span class="cover-fallback">{{ a.title }}</span>
           <img v-if="a.cover" :src="a.cover" :alt="''" loading="lazy" @error="$event.target.remove()">
           <span class="cover-kind kind-pill" :class="kindClass(a)">{{ a.type || 'Album' }}</span>
-          <span class="cover-status status-pill" v-if="shownStatus(a.status)" :class="a.status"><span class="dot"></span>{{ statusLabel(a.status) }}</span>
+          <span class="cover-status status-pill" v-if="cardChip(a)" :class="cardChip(a)?.cls"><span class="dot"></span>{{ cardChip(a)?.label }}</span>
+          <span class="cover-status sk-block sk-status" v-else-if="ownedPending(a)" aria-hidden="true"></span>
         </div>
         <div class="meta">
           <div class="title">{{ a.title }}</div>
@@ -250,101 +252,24 @@
     </div>
 
     <select class="input plain settings-switch" aria-label="Settings section" :value="settingsTab" @change="goSettingsTab($event.target.value)">
-      <option value="lidarr">Lidarr</option>
       <option value="notifications">Notifications</option>
       <option value="users">Users</option>
     </select>
 
     <nav class="subtabs" aria-label="Settings sections">
-      <a href="#/settings" :class="{ active: settingsTab === 'lidarr' }" @click.prevent="goSettingsTab('lidarr')">Lidarr</a>
-      <a href="#/settings/notifications" :class="{ active: settingsTab === 'notifications' }" @click.prevent="goSettingsTab('notifications')">Notifications</a>
+      <a href="#/settings" :class="{ active: settingsTab === 'notifications' }" @click.prevent="goSettingsTab('notifications')">Notifications</a>
       <a href="#/settings/users" :class="{ active: settingsTab === 'users' }" @click.prevent="goSettingsTab('users')">Users</a>
     </nav>
 
-    <p class="error-text" v-if="cfgError && settingsTab !== 'notifications'" role="alert">{{ cfgError }}</p>
-    <div class="cards" v-if="!cfg && !cfgError && settingsTab === 'lidarr'" role="status" aria-label="Loading">
-      <section class="card sk-card" v-for="i in 2" :key="i" aria-hidden="true">
-        <div class="sk-card-head"><span class="sk-block sk-icon"></span><span class="sk-card-title"><span class="sk-line w30"></span><span class="sk-line w55"></span></span></div>
-        <div class="sk-field" v-for="j in 3" :key="j"><span class="sk-line w30"></span><span class="sk-block sk-input"></span></div>
-      </section>
-    </div>
     <div class="cards" v-if="!ncfg && !nerror && settingsTab === 'notifications'" role="status" aria-label="Loading">
       <section class="card sk-card" v-for="i in 2" :key="i" aria-hidden="true">
         <div class="sk-card-head"><span class="sk-block sk-icon"></span><span class="sk-card-title"><span class="sk-line w30"></span><span class="sk-line w55"></span></span></div>
         <div class="sk-field" v-for="j in 3" :key="j"><span class="sk-line w30"></span><span class="sk-block sk-input"></span></div>
       </section>
     </div>
-    <ul class="user-list" v-if="settingsTab === 'users' && (!cfg || !usersLoaded) && !usersError && !cfgError" role="status" aria-label="Loading">
+    <ul class="user-list" v-if="settingsTab === 'users' && !usersLoaded && !usersError" role="status" aria-label="Loading">
       <li class="user-row sk-user" v-for="i in 4" :key="i" aria-hidden="true"><span class="sk-user-text"><span class="sk-line w30"></span><span class="sk-line w55"></span></span><span class="sk-block sk-toggle"></span></li>
     </ul>
-
-    <p class="banner" v-if="cfg && settingsTab === 'lidarr' && cfg.read_only">Settings are read-only (<code>ALBUMARR_SETTINGS_READONLY</code>). Nothing here can be changed from the page.</p>
-
-    <form class="cards with-bar" v-if="cfg && settingsTab === 'lidarr'" @submit.prevent="save" autocomplete="off">
-      <section class="card">
-        <div class="card-head">
-          <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9 3v11.55A4 4 0 1 0 11 18V8h6V3H9z"></path></svg></div>
-          <div class="card-text"><h2>Lidarr</h2></div>
-          <span class="conn-pill" :class="cfg.configured ? 'on' : 'off'">{{ cfg.configured ? 'Configured' : 'Not configured' }}</span>
-        </div>
-        <div class="card-grid">
-          <div class="field">
-            <label class="field-label" for="f-url">URL <span class="lock-label" v-if="lock('lidarr.url')" :title="lockText('lidarr.url')">{{ lockText('lidarr.url') }}</span></label>
-            <input id="f-url" class="input plain" :class="{ locked: lock('lidarr.url') }" type="url" inputmode="url" v-model="form.url" :readonly="lock('lidarr.url') ? true : null" placeholder="http://lidarr:8686" autocapitalize="off" autocorrect="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label class="field-label" for="f-key">API key <span class="lock-label" v-if="lock('lidarr.api_key')" :title="lockText('lidarr.api_key')">{{ lockText('lidarr.api_key') }}</span></label>
-            <input id="f-key" class="input plain" :class="{ locked: lock('lidarr.api_key') }" type="password" v-model="form.api_key" :readonly="lock('lidarr.api_key') ? true : null" :placeholder="cfg.values.api_key_set ? cfg.values.api_key + ' (saved, type to replace)' : 'Lidarr → Settings → General'" autocomplete="new-password" autocapitalize="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label class="field-label" for="f-web">Web address (optional) <span class="lock-label" v-if="lock('lidarr.web_url')" :title="lockText('lidarr.web_url')">{{ lockText('lidarr.web_url') }}</span></label>
-            <input id="f-web" class="input plain" :class="{ locked: lock('lidarr.web_url') }" type="url" inputmode="url" v-model="form.web_url" :readonly="lock('lidarr.web_url') ? true : null" placeholder="https://lidarr.example.com" autocapitalize="off" autocorrect="off" spellcheck="false">
-            <p class="hint">Where you open Lidarr in a browser. Admins get an "Open in Lidarr" link on an album when it is set.</p>
-          </div>
-        </div>
-        <div class="card-foot">
-          <button type="button" class="btn btn-test" @click="runTest(true)" :disabled="testing">
-            <span class="spinner" v-if="testing"></span>{{ testing ? 'Testing…' : 'Test connection' }}
-          </button>
-          <span class="msg ok" v-if="testResult && testResult.ok">{{ testResult?.version ? 'Connected · ' + testResult?.version : testResult?.message }}</span>
-          <span class="msg bad" v-if="testResult && !testResult.ok">{{ testResult?.message }}</span>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></div>
-          <div class="card-text"><h2>Requesting</h2></div>
-          <span class="conn-pill" :class="cfg.requests_enabled ? 'on' : 'off'">{{ cfg.requests_enabled ? 'On' : 'Off' }}</span>
-        </div>
-        <p class="note-text" v-if="!cfg.configured && !options">Connect to Lidarr first.</p>
-        <div class="card-grid" v-else>
-          <div class="field">
-            <label class="field-label" for="f-root">Root folder <span class="lock-label" v-if="lock('lidarr.root_folder')" :title="lockText('lidarr.root_folder')">{{ lockText('lidarr.root_folder') }}</span></label>
-            <select id="f-root" class="input plain" :class="{ locked: lock('lidarr.root_folder') }" v-if="rootChoices().length" v-model="form.root_folder" :disabled="!!lock('lidarr.root_folder')">
-              <option value="">Choose…</option>
-              <option v-for="r in rootChoices()" :value="r">{{ r }}</option>
-            </select>
-            <input id="f-root" class="input plain" :class="{ locked: lock('lidarr.root_folder') }" v-else v-model="form.root_folder" :readonly="lock('lidarr.root_folder') ? true : null" placeholder="/music" autocapitalize="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label class="field-label" for="f-qp">Quality profile <span class="lock-label" v-if="lock('lidarr.quality_profile_id')" :title="lockText('lidarr.quality_profile_id')">{{ lockText('lidarr.quality_profile_id') }}</span></label>
-            <select id="f-qp" class="input plain" :class="{ locked: lock('lidarr.quality_profile_id') }" v-if="options" v-model.number="form.quality_profile_id" :disabled="!!lock('lidarr.quality_profile_id')">
-              <option :value="0">Choose…</option>
-              <option v-for="p in profileChoices('quality_profile_id', options?.qualityProfiles)" :value="p.id">{{ p.name }}</option>
-            </select>
-            <input id="f-qp" class="input plain" :class="{ locked: lock('lidarr.quality_profile_id') }" v-else type="number" min="0" v-model.number="form.quality_profile_id" :readonly="lock('lidarr.quality_profile_id') ? true : null">
-          </div>
-        </div>
-      </section>
-
-      <p class="banner warn" v-if="warning">{{ warning }}</p>
-      <div class="save-bar" v-if="!cfg.read_only && bar().cls" :class="bar().cls" role="status">
-        <span class="msg"><span class="dot"></span>{{ bar().msg }}</span>
-        <button type="button" class="btn btn-ghost" @click="discard" :disabled="saving || !dirty()">Discard</button>
-        <button type="submit" class="btn primary" :disabled="saving || !dirty()"><span class="spinner" v-if="saving"></span>Save</button>
-      </div>
-    </form>
 
     <p class="error-text" v-if="nerror && settingsTab === 'notifications'" role="alert">{{ nerror }}</p>
     <p class="banner" v-if="ncfg && settingsTab === 'notifications' && ncfg.read_only">Settings are read-only (<code>ALBUMARR_SETTINGS_READONLY</code>). Nothing here can be changed from the page.</p>
@@ -446,7 +371,7 @@
       </div>
     </form>
 
-    <section class="card users-card" v-if="cfg && settingsTab === 'users'" aria-labelledby="users-h">
+    <section class="card users-card" v-if="usersLoaded && settingsTab === 'users'" aria-labelledby="users-h">
       <div class="card-head">
         <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"></circle><path d="M3 19c0-3.2 2.7-5 6-5s6 1.8 6 5M16 6.2a3 3 0 0 1 0 5.6M18 14.4c1.7.6 3 2 3 4.6"></path></svg></div>
         <div class="card-text"><h2 id="users-h">Users</h2><p>Who has signed in. Approvers can approve and decline requests; admins (by group) always can.</p></div>
@@ -552,7 +477,7 @@
     </ul>
     <div class="empty" v-if="issuesLoaded && !issues.length">
       <span class="title">No issues</span>
-      <span class="sub">Lidarr answers, the profiles requests need are there, and the settings match. Everything albumarr checks looks fine.</span>
+      <span class="sub">SoulSync answers and takes the API key, and the login and notifications are set up. Everything albumarr checks looks fine.</span>
     </div>
     <ul class="issue-list" v-if="issues.length">
       <li class="issue" v-for="i in issues" :key="i.id + i.title" :class="i.severity">
@@ -584,7 +509,7 @@
           <button type="button" role="menuitemradio" :aria-checked="sort === 'recent'" @click="pick('sort', 'recent')"><span class="check">{{ sort === 'recent' ? '✓' : '' }}</span>Most recent</button>
           <button type="button" role="menuitemradio" :aria-checked="sort === 'modified'" @click="pick('sort', 'modified')"><span class="check">{{ sort === 'modified' ? '✓' : '' }}</span>Last modified</button>
           <hr>
-          <button type="button" role="menuitemradio" v-for="f in ['all', 'pending', 'approved', 'processing', 'failed', 'declined', 'available']" :key="f" :aria-checked="filter === f" @click="pick('filter', f)"><span class="check">{{ filter === f ? '✓' : '' }}</span>{{ f[0].toUpperCase() + f.slice(1) }}</button>
+          <button type="button" role="menuitemradio" v-for="f in ['all', 'pending', 'approved', 'failed', 'declined']" :key="f" :aria-checked="filter === f" @click="pick('filter', f)"><span class="check">{{ filter === f ? '✓' : '' }}</span>{{ { all: 'All', pending: 'Pending', approved: 'Approved', failed: 'Starting later', declined: 'Declined' }[f] }}</button>
         </div>
       </div>
     </div>
@@ -620,7 +545,7 @@
           <div class="req-who" v-if="canApprove()">{{ r.requester.name }}</div>
           <div class="req-meta">Asked {{ ago(r.createdAt) }}<span v-if="r.decidedBy"> · {{ r.state === 'declined' ? 'declined' : 'approved' }}{{ r.autoApproved ? ' automatically' : ' by ' + r.decidedBy.name }} {{ ago(r.decidedAt) }}</span></div>
           <div class="req-reason" v-if="r.state === 'declined' && r.declineReason">“{{ r.declineReason }}”</div>
-          <div class="req-reason" v-if="r.lidarrResult === 'added_unsearched'">Approved, but it could not be started.</div>
+          <div class="req-reason" v-if="r.lidarrResult === 'added_unsearched'">Approved. SoulSync was busy, so it starts with its next run.</div>
           <p class="error-text" v-if="rowError[r.id]" role="alert">{{ rowError[r.id] }}</p>
           <form class="decline-form" v-if="declining === r.id" @submit.prevent="decline(r)">
             <input class="input plain" v-model="declineReason" maxlength="500" placeholder="Reason (optional, shown to the requester)" aria-label="Reason for declining" autocomplete="off">
@@ -698,23 +623,21 @@
               </form>
             </div>
             <p class="note-text" v-if="detail.status === 'pending' && !detail.pendingRequest">A request for this album is waiting for an approver.</p>
-            <div class="request" v-if="(detail.canRequest && mayRequest()) || requestNote || requestError">
-              <button type="button" class="btn primary" v-if="detail.canRequest && mayRequest()" @click="request" :disabled="requesting">
-                <span class="spinner" v-if="requesting"></span>{{ requesting ? 'Adding…' : (detail.earlierApproval ? 'Request again' : 'Request') }}
+            <div class="request" v-if="(detail.canRequest && mayRequest()) || (detail.status === 'available' && mayRequest()) || requestNote || requestError">
+              <button type="button" class="btn in-library" v-if="detail.status === 'available' && mayRequest()" disabled>In library</button>
+              <button type="button" class="btn primary" v-if="detail.canRequest && mayRequest() && !requestNote" @click="openRequestDialog()" :disabled="requesting">
+                {{ detail.earlierApproval ? 'Request again' : 'Request' }}
               </button>
-              <p class="note-text" v-if="detail.earlierApproval && detail.canRequest && mayRequest() && !requestNote">{{ detail.earlierApproval.byYou ? 'You requested this and it was approved' : 'This was requested and approved' }} {{ ago(detail.earlierApproval.at) }}, but it is not being fetched any more. {{ canApprove() ? 'Requesting it again starts it again.' : 'Requesting it again sends it to an approver.' }}</p>
+              <p class="note-text" v-if="detail.earlierApproval && detail.canRequest && mayRequest() && !requestNote">{{ detail.earlierApproval.byYou ? 'You requested this and it was approved' : 'This was requested and approved' }} {{ ago(detail.earlierApproval.at) }}, and it is not in the library yet. SoulSync may still be looking; see its wishlist. {{ canApprove() ? 'Requesting it again puts it on the wishlist again.' : 'Requesting it again sends it to an approver.' }}</p>
               <p class="ok-text" v-if="requestNote">{{ requestNote }}</p>
-              <p class="error-text" v-if="requestError" role="alert">{{ requestError }}</p>
             </div>
-            <a class="ext-link" :href="detail.musicbrainzUrl" target="_blank" rel="noopener noreferrer">View on MusicBrainz &#8599;</a>
-            <a class="ext-link" v-if="me?.lidarr_web_url && detail.library" :href="me.lidarr_web_url + '/album/' + view().id" target="_blank" rel="noopener noreferrer">Open in Lidarr &#8599;</a>
-          </div>
+            <a class="ext-link" :href="detail.musicbrainzUrl" target="_blank" rel="noopener noreferrer">View on MusicBrainz &#8599;</a>          </div>
           <div class="sheet-details" v-if="!detail && detailLoading" role="status" aria-label="Loading details">
             <div class="sk-facts" aria-hidden="true">
               <div v-for="i in (view().status ? 3 : 2)" :key="i"><span class="sk-line w30"></span><span class="sk-line w55"></span></div>
             </div>
             <div class="sk-tags" aria-hidden="true"><span class="sk-block sk-tag"></span><span class="sk-block sk-tag"></span><span class="sk-block sk-tag"></span></div>
-            <div class="sk-block sk-button" v-if="mayRequest() && !['available', 'processing', 'requested', 'pending'].includes(view().status)" aria-hidden="true"></div>
+            <div class="sk-block sk-button" v-if="mayRequest() && !['available', 'pending'].includes(view().status)" aria-hidden="true"></div>
             <span class="sk-line w45" aria-hidden="true"></span>
           </div>
           <p class="error-text" v-if="detailError" role="alert">{{ detailError }}</p>
@@ -728,31 +651,58 @@
       <div class="sheet-tracks" v-else-if="detail">
         <div class="tracks-head">
           <h3>Tracks</h3>
-          <span class="faint" v-if="trackNote() && !picking">{{ trackNote() }}</span>
-          <button type="button" class="btn small" v-if="mayPick() && !picking" @click="startPicking()">Pick tracks</button>
-          <span class="faint" v-if="picking">Tick the ones you want.</span>
+          <span class="faint" v-if="trackNote()">{{ trackNote() }}</span>
         </div>
-        <p class="ok-text" v-if="pickNote" role="status">{{ pickNote }}</p>
         <div v-for="g in discs()" :key="g.disc">
           <div class="disc-label" v-if="discs().length > 1">Disc {{ g.disc }}</div>
-          <ol class="tracklist" :class="{ picking }">
-            <li v-for="t in g.tracks" :class="{ missing: t.hasFile === false, picked: picking && picked[t.recording] }" @click="togglePick(t)">
-              <span class="num" v-if="!picking">{{ t.number }}</span>
-              <span class="num pick" v-else><input type="checkbox" :checked="!!picked[t.recording]" :disabled="!t.recording" @click.stop @change="togglePick(t)" :aria-label="'Pick ' + t.title"></span>
+          <ol class="tracklist">
+            <li v-for="t in g.tracks" :class="{ missing: t.hasFile === false }">
+              <span class="num">{{ t.number }}</span>
               <span class="name">{{ t.title }}<span class="track-artist" v-if="t.artist"> · {{ t.artist }}</span></span>
-              <span class="have" v-if="t.hasFile === true" title="On disk" aria-label="On disk">&#10003;</span>
-              <span class="have off" v-else-if="t.hasFile === false" title="Not on disk" aria-label="Not on disk">&ndash;</span>
+              <span class="have" v-if="t.hasFile === true" title="In library" aria-label="In library">&#10003;</span>
+              <span class="have off" v-else-if="t.hasFile === false" title="Not in library" aria-label="Not in library">&ndash;</span>
               <span class="dur">{{ fmtDuration(t.durationMs) }}</span>
             </li>
           </ol>
         </div>
         <p class="note-text" v-if="!tracks().length">No track list is available for this album.</p>
-        <div class="pick-bar" v-if="picking" role="region" aria-label="Picked tracks">
-          <p class="error-text" v-if="pickError" role="alert">{{ pickError }}</p>
-          <div class="pick-bar-row">
-            <span class="pick-count">{{ pickCount() ? pickCount() + (pickCount() === 1 ? ' track' : ' tracks') : 'No tracks picked' }}</span>
-            <button type="button" class="btn" @click="stopPicking()" :disabled="pickBusy">Cancel</button>
-            <button type="button" class="btn primary" @click="requestPicked()" :disabled="pickBusy || !pickCount()"><span class="spinner" v-if="pickBusy"></span>Request</button>
+      </div>
+
+      <!-- Request: choose what to ask for, as Seerr does for a series' seasons -->
+      <div class="dialog-backdrop" v-if="reqDialog" @click.self="closeRequest()">
+        <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="req-dialog-h">
+          <div class="dialog-head">
+            <h2 id="req-dialog-h">Request {{ view().title }}</h2>
+            <p class="faint">{{ view().artist }}</p>
+          </div>
+          <label class="toggle dialog-all">
+            <input type="checkbox" :checked="allMissingPicked()" :disabled="!missingTracks().length" @change="pickAll($event.target.checked)">
+            <span>{{ tracks().some((t) => t.hasFile === true) ? 'All missing tracks' : 'All tracks' }} <span class="faint">({{ missingTracks().length }})</span></span>
+          </label>
+          <div class="dialog-body">
+            <div v-for="g in discs()" :key="g.disc">
+              <label class="toggle disc-toggle" v-if="discs().length > 1">
+                <input type="checkbox" :checked="discPicked(g) === 'all'" :indeterminate="discPicked(g) === 'some'" :disabled="!discMissing(g).length" @change="pickDisc(g, $event.target.checked)">
+                <span>Disc {{ g.disc }}</span>
+              </label>
+              <ul class="pick-list">
+                <li v-for="t in g.tracks" :class="{ owned: t.hasFile === true }">
+                  <label class="toggle">
+                    <input type="checkbox" :checked="!!picked[t.recording]" :disabled="!pickable(t)" @change="togglePick(t)" :aria-label="t.title">
+                    <span class="num">{{ t.number }}</span>
+                    <span class="name">{{ t.title }}<span class="track-artist" v-if="t.artist"> · {{ t.artist }}</span></span>
+                    <span class="tag" v-if="t.hasFile === true">In library</span>
+                  </label>
+                </li>
+              </ul>
+            </div>
+          </div>
+          <p class="error-text" v-if="requestError" role="alert">{{ requestError }}</p>
+          <div class="dialog-foot">
+            <button type="button" class="btn" @click="closeRequest()" :disabled="requesting">Cancel</button>
+            <button type="button" class="btn primary" @click="confirmRequest()" :disabled="requesting || !pickCount()">
+              <span class="spinner" v-if="requesting"></span>{{ requestLabel() }}
+            </button>
           </div>
         </div>
       </div>

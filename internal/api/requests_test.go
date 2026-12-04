@@ -101,7 +101,7 @@ func TestDecisionErrorsMapToTheRightStatus(t *testing.T) {
 		"Lidarr is down":      {catalog.ErrUnavailable, http.StatusServiceUnavailable},
 		"requests turned off": {catalog.ErrRequestsDisabled, http.StatusForbidden},
 		"read-only SoulSync":  {soulsync.ErrReadOnlyKey, http.StatusBadGateway},
-		"nobody's playlist":   {&requests.NoProfileError{Name: "bob"}, http.StatusConflict},
+		"nobody's playlist":   {&requests.NoProfileError{Name: "bob"}, http.StatusUnprocessableEntity},
 	} {
 		for _, path := range []string{"/api/requests/7/approve", "/api/requests/7/decline"} {
 			rec := postBody(muxWith(&fakeRequests{err: tc.err}, adminAuth()), path, `{}`, sameOrigin)
@@ -151,7 +151,7 @@ func TestAScopeTheRoleMayNotReadIs403(t *testing.T) {
 func searchRig(albums []catalog.Album, pending map[string]requests.Record, role auth.Role) (*http.ServeMux, *fakeRequests) {
 	rq := &fakeRequests{pending: pending}
 	mux := http.NewServeMux()
-	New(&fakeCatalog{res: catalog.SearchResult{Albums: albums, LibraryOK: true}}, &fakeCovers{}, &fakeSettings{}, as(role), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(&fakeCatalog{res: catalog.SearchResult{Albums: albums, LibraryOK: true}}, &fakeCovers{}, as(role), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	return mux, rq
 }
 
@@ -197,7 +197,7 @@ func TestAFailedPendingLookupOnlyCostsTheChip(t *testing.T) {
 func detailRig(d catalog.Detail, pending map[string]requests.Record, role auth.Role) *http.ServeMux {
 	rq := &fakeRequests{pending: pending}
 	mux := http.NewServeMux()
-	New(&fakeCatalog{detail: d}, &fakeCovers{}, &fakeSettings{}, as(role), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(&fakeCatalog{detail: d}, &fakeCovers{}, as(role), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	return mux
 }
 
@@ -224,10 +224,10 @@ func TestApproversSeeTheWaitingRequestOnTheSheet(t *testing.T) {
 	}
 }
 
-func TestTheSheetLeavesAnAlbumLidarrKnowsAlone(t *testing.T) {
-	d := catalog.Detail{Album: catalog.Album{ID: id1, Status: catalog.StatusRequested}}
+func TestTheSheetLeavesAnAlbumInTheLibraryAlone(t *testing.T) {
+	d := catalog.Detail{Album: catalog.Album{ID: id1, Status: catalog.StatusAvailable}}
 	rec := get(detailRig(d, map[string]requests.Record{id1: {ID: 5}}, auth.Admin), "/api/album/"+id1)
-	if !strings.Contains(rec.Body.String(), `"status":"requested"`) || strings.Contains(rec.Body.String(), "pendingRequest") {
+	if !strings.Contains(rec.Body.String(), `"status":"available"`) || strings.Contains(rec.Body.String(), "pendingRequest") {
 		t.Errorf("%s", rec.Body)
 	}
 }
@@ -235,7 +235,7 @@ func TestTheSheetLeavesAnAlbumLidarrKnowsAlone(t *testing.T) {
 func TestTheSheetWorksWhenTheRecordsCannotBeRead(t *testing.T) {
 	rq := &fakeRequests{pendingErr: errors.New("boom")}
 	mux := http.NewServeMux()
-	New(&fakeCatalog{detail: catalog.Detail{Album: catalog.Album{ID: id1}, CanRequest: true}}, &fakeCovers{}, &fakeSettings{}, adminAuth(), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(&fakeCatalog{detail: catalog.Detail{Album: catalog.Album{ID: id1}, CanRequest: true}}, &fakeCovers{}, adminAuth(), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	rec := get(mux, "/api/album/"+id1)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canRequest":true`) {
 		t.Errorf("%d %s", rec.Code, rec.Body)
@@ -295,13 +295,13 @@ func TestAnAlbumLidarrDoesNotKnowIsA422(t *testing.T) {
 
 func earlierRig(d catalog.Detail, rq *fakeRequests, who auth.Role) http.Handler {
 	mux := http.NewServeMux()
-	New(&fakeCatalog{detail: d}, &fakeCovers{}, &fakeSettings{}, as(who), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(&fakeCatalog{detail: d}, &fakeCovers{}, as(who), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	return mux
 }
 
 func TestTheSheetSaysAnAlbumWasApprovedBeforeWhenLidarrNoLongerWantsIt(t *testing.T) {
 	at := time.Date(2026, 10, 12, 20, 59, 0, 0, time.UTC)
-	d := catalog.Detail{Album: catalog.Album{ID: id1, Status: catalog.StatusInLidarr}, CanRequest: true}
+	d := catalog.Detail{Album: catalog.Album{ID: id1}, CanRequest: true}
 	earlier := requests.Record{ID: 9, State: requests.Approved, Requester: requests.Person{Sub: "sub-user", Name: "Cindy"}, CreatedAt: at.Add(-time.Hour), DecidedAt: &at}
 	body := get(earlierRig(d, &fakeRequests{lastApproved: earlier}, auth.User), "/api/album/"+id1).Body.String()
 	if !strings.Contains(body, `"earlierApproval":{"at":"2026-10-12T20:59:00Z","byYou":true}`) {
@@ -369,7 +369,7 @@ const artistPath = "/api/artist/b8a7c51f-362c-4dcb-a259-bc6e0095f0a6"
 
 func artistRig(rq *fakeRequests, fa *fakeArtists, who auth.Role) *http.ServeMux {
 	mux := http.NewServeMux()
-	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, as(who), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Artists(fa).Routes(mux)
+	New(&fakeCatalog{}, &fakeCovers{}, as(who), &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Artists(fa).Routes(mux)
 	return mux
 }
 
@@ -426,7 +426,7 @@ func TestAnArtistsPageErrors(t *testing.T) {
 
 func TestArtistRoutesAre404WhenNotSetUp(t *testing.T) {
 	mux := http.NewServeMux()
-	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, as(auth.User), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(&fakeCatalog{}, &fakeCovers{}, as(auth.User), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	for _, p := range []string{"/api/artists?q=ed", artistPath, artistPath + "/photo"} {
 		if rec := get(mux, p); rec.Code != http.StatusNotFound {
 			t.Errorf("%s: %d", p, rec.Code)

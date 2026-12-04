@@ -1,8 +1,5 @@
 const STATUS_LABELS = {
-  available: 'Available',
-  processing: 'Processing',
-  requested: 'Requested',
-  notfound: 'Not found',
+  available: 'In library',
   pending: 'Pending approval',
 };
 
@@ -30,7 +27,7 @@ function api(url, opts) {
 const HASHES = { requests: '#/requests', issues: '#/issues', settings: '#/settings', account: '#/account' };
 const PAGE_OF_HASH = { '#/requests': 'requests', '#/approvals': 'requests', '#/issues': 'issues', '#/settings': 'settings', '#/settings/users': 'settings', '#/settings/notifications': 'settings', '#/account': 'account' };
 const TAB_OF_HASH = { '#/settings/users': 'users', '#/settings/notifications': 'notifications' };
-const HASH_OF_TAB = { users: '#/settings/users', notifications: '#/settings/notifications', lidarr: '#/settings' };
+const HASH_OF_TAB = { users: '#/settings/users', notifications: '#/settings' };
 
 // The theme: 'auto' follows the device, 'light' and 'dark' are a choice. <html data-theme> always
 // holds what is shown (light or dark); the head sets it before the first paint, and this keeps
@@ -58,6 +55,7 @@ function App() {
   // reason to trigger a re-render.
   let timer = null;
   let seq = 0;
+  const ownedAsking = new Set(); // album ids whose ownership question is in flight
   let detailSeq = 0;
   let artistSeq = 0;
 
@@ -66,6 +64,7 @@ function App() {
     shownQuery: '',
     albums: [],
     libraryOk: true,
+    owned: {}, // album id -> { have, total, complete } from SoulSync, or null when unknown
     hasMore: false,
     nextOffset: 0,
     loadingMore: false,
@@ -94,12 +93,9 @@ function App() {
     requesting: false,
     requestNote: '',
     requestError: '',
-    // picking some tracks of the open album, to the requester's SoulSync wishlist
-    picking: false,
+    // the request dialog: which tracks of the open album are ticked
+    reqDialog: false,
     picked: {}, // recording ID -> true
-    pickBusy: false,
-    pickNote: '',
-    pickError: '',
 
     // a pasted playlist link: what SoulSync read from it, and asking for it
     linkMode: false, // the search box holds a link, so it shows a playlist, not search results
@@ -115,16 +111,15 @@ function App() {
     // --- settings page ---
 
     page: 'search',
-    settingsTab: 'lidarr', // lidarr | notifications | users
+    settingsTab: 'notifications', // notifications | users
     me: null, // GET /api/me: who is signed in and what they may do
 
     // requests: a person's own, or everyone's for approvers and admins
     reqs: [],
-    prog: {}, // album id -> where Lidarr has it: { status, stage }
     reqsLoaded: false,
     reqsError: '',
     sort: 'recent', // recent | modified
-    filter: 'all', // all | pending | approved | processing | failed | declined | available
+    filter: 'all', // all | pending | approved | failed | declined
     menuOpen: false,
     pendingCount: 0,
     notice: '',
@@ -151,16 +146,6 @@ function App() {
     userBusy: {},
     // SoulSync profiles a person's playlists can be made in (GET /api/soulsync/profiles)
     soulProfiles: { enabled: false, profiles: [], matches: {} },
-    cfg: null, // GET /api/settings (admins)
-    cfgError: '',
-    form: { url: '', api_key: '', root_folder: '', quality_profile_id: 0, web_url: '' },
-    options: null, // root folders and profiles Lidarr offered on the last successful test
-    testing: false,
-    testResult: null,
-    saving: false,
-    saveState: '',
-    saveError: '',
-    warning: '',
 
     // Notifications (admins): the ntfy server and the shared channel
     ncfg: null, // GET /api/notifications
@@ -242,7 +227,6 @@ function App() {
         return;
       }
       if (page === 'settings') {
-        this.loadSettings();
         this.loadUsers();
         this.loadNotifications();
       } else if (page === 'account') {
@@ -254,156 +238,18 @@ function App() {
       }
     },
 
-    async loadSettings() {
-      this.cfgError = '';
-      try {
-        const res = await api('/api/settings', { cache: 'no-store' });
-        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-        this.applySettings(await res.json());
-        if (this.cfg.configured && this.page === 'settings') this.runTest(false);
-      } catch (e) {
-        this.cfgError = e.message;
-      }
-    },
-
-    // applySettings makes the form show what the server now has. The API key is
-    // never sent to the page, so its field starts empty: empty means "keep".
-    applySettings(c) {
-      this.cfg = c;
-      const v = c.values;
-      this.form = {
-        url: v.url,
-        api_key: '',
-        root_folder: v.root_folder,
-        quality_profile_id: v.quality_profile_id,
-        web_url: v.web_url || '',
-      };
-    },
-
     // mayRequest: anyone let in may ask. What happens next depends on who asks (see
-    // canApprove): an approver's request goes straight to Lidarr, a user's waits.
+    // canApprove): an approver's request goes straight to SoulSync, a user's waits.
     mayRequest() {
       return !!this.me && this.me.role !== 'none' && !!this.me.requests_enabled;
     },
 
-    // Playlists go to SoulSync, so they can be requested whether or not Lidarr is set up.
     mayRequestPlaylist() {
       return !!this.me && this.me.role !== 'none' && !!this.me.playlists_enabled;
     },
 
     canApprove() {
       return !!this.me && (this.me.role === 'approver' || this.me.role === 'admin');
-    },
-
-    lock(key) {
-      return this.cfg && this.cfg.locks ? this.cfg.locks[key] : null;
-    },
-
-    lockText(key) {
-      const l = this.lock(key);
-      if (!l) return '';
-      if (l.reason === 'env') return 'Managed by ' + l.env_var;
-      if (l.reason === 'paired') return 'Locked with ' + l.env_var;
-      return 'Read-only';
-    },
-
-    // rootChoices lists Lidarr's root folders, plus the current value if Lidarr
-    // does not offer it, so a saved setting is never silently dropped.
-    rootChoices() {
-      if (!this.options) return [];
-      const l = this.options.rootFolders.slice();
-      if (this.form.root_folder && !l.includes(this.form.root_folder)) l.push(this.form.root_folder);
-      return l;
-    },
-
-    profileChoices(key, list) {
-      const l = (list || []).slice();
-      const id = this.form[key];
-      if (id && !l.some((p) => p.id === id)) l.push({ id, name: 'Profile ' + id + ' (not in Lidarr)' });
-      return l;
-    },
-
-    // runTest asks the server to try the connection. With the fields empty or
-    // unchanged the server uses the saved key against the saved URL; the page
-    // only ever sends a key it was typed. manual=false is the quiet refresh
-    // that fills the dropdowns.
-    async runTest(manual) {
-      if (this.testing) return;
-      this.testing = true;
-      if (manual) this.testResult = null;
-      try {
-        const res = await api('/api/settings/test', {
-          method: 'POST',
-          headers: { 'X-Albumarr': '1', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: this.form.url, api_key: this.form.api_key }),
-        });
-        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-        const r = await res.json();
-        if (manual || !r.ok) this.testResult = r;
-        if (r.ok && r.options) {
-          this.options = r.options;
-          this.applyDefaults();
-        }
-      } catch (e) {
-        this.testResult = { ok: false, message: e.message };
-      } finally {
-        this.testing = false;
-      }
-    },
-
-    // applyDefaults pre-fills what only has one sensible answer, never over a
-    // value that is set or locked: the only root folder Lidarr has. The user still
-    // saves. (The metadata profile is not a choice: it is always "None".)
-    applyDefaults() {
-      const o = this.options;
-      if (!o) return;
-      if (!this.lock('lidarr.root_folder') && !this.form.root_folder && o.rootFolders.length === 1) {
-        this.form.root_folder = o.rootFolders[0];
-      }
-    },
-
-    // changes is what differs from the server's view; locked fields and an
-    // empty API key are left out.
-    changes() {
-      if (!this.cfg) return {};
-      const v = this.cfg.values;
-      const f = this.form;
-      const out = {};
-      if (!this.lock('lidarr.url') && f.url.trim() !== v.url) out.url = f.url.trim();
-      if (!this.lock('lidarr.api_key') && f.api_key.trim() !== '') out.api_key = f.api_key.trim();
-      if (!this.lock('lidarr.root_folder') && f.root_folder.trim() !== v.root_folder) out.root_folder = f.root_folder.trim();
-      if (!this.lock('lidarr.web_url') && f.web_url.trim() !== (v.web_url || '')) out.web_url = f.web_url.trim();
-      for (const k of ['quality_profile_id']) {
-        const n = Number(f[k]) || 0;
-        if (!this.lock('lidarr.' + k) && n !== v[k]) out[k] = n;
-      }
-      return out;
-    },
-
-    dirty() {
-      return Object.keys(this.changes()).length > 0;
-    },
-
-    // The save bar is Reaparr's: it appears only when it has something to say (a
-    // failure, a save under way, a moment's "saved", or unsaved changes) and is
-    // hidden otherwise. "Saved" wins for its few seconds even if the form is dirty
-    // again at once: after the connection is saved the only root folder is
-    // pre-filled, which is a change still to confirm, and showing "unsaved changes"
-    // straight away would read as if the save had not worked.
-    bar() {
-      if (this.saveState === 'failed') return { cls: 'failed', msg: this.saveError };
-      if (this.saving) return { cls: 'dirty', msg: 'Saving…' };
-      if (this.saveState === 'saved') return { cls: 'saved', msg: 'Settings saved' };
-      if (this.dirty()) return { cls: 'dirty', msg: 'You have unsaved changes' };
-      return { cls: '', msg: '' };
-    },
-
-    // discard puts the form back to what the server has.
-    discard() {
-      if (!this.cfg) return;
-      this.applySettings(this.cfg);
-      this.saveState = '';
-      this.saveError = '';
     },
 
     goSettingsTab(tab) {
@@ -416,7 +262,7 @@ function App() {
     openLink(link) {
       if (this.selected) this.close();
       if (!link.startsWith('#/settings')) return this.go('issues');
-      this.settingsTab = TAB_OF_HASH[link] || 'lidarr';
+      this.settingsTab = TAB_OF_HASH[link] || 'notifications';
       history.pushState(null, '', location.pathname + link);
       this.showPage('settings');
     },
@@ -627,38 +473,6 @@ function App() {
       }
     },
 
-    async save() {
-      const body = this.changes();
-      if (this.saving || !Object.keys(body).length) return;
-      this.saving = true;
-      this.saveState = '';
-      this.warning = '';
-      try {
-        const res = await api('/api/settings', {
-          method: 'POST',
-          headers: { 'X-Albumarr': '1', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lidarr: body }),
-        });
-        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-        const data = await res.json();
-        this.applySettings(data.settings);
-        this.warning = data.warning || '';
-        this.saveState = 'saved';
-        // "Saved" is a confirmation, not a state: let it go after a moment, unless
-        // something newer has happened.
-        setTimeout(() => { if (this.saveState === 'saved') this.saveState = ''; }, 3000);
-        this.testResult = null;
-        this.options = null;
-        if (this.cfg.configured) this.runTest(false);
-        this.loadIssues(true, true);
-      } catch (e) {
-        this.saveError = e.message;
-        this.saveState = 'failed';
-      } finally {
-        this.saving = false;
-      }
-    },
-
     setTheme(mode) {
       this.theme = mode;
       try {
@@ -707,7 +521,9 @@ function App() {
         this.search();
       }
       window.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && this.selected) this.close();
+        if (e.key !== 'Escape') return;
+        if (this.reqDialog) this.closeRequest(); // the dialog first, the album page after
+        else if (this.selected) this.close();
       });
       window.addEventListener('popstate', () => this.syncFromHash());
       this.syncFromHash();
@@ -775,6 +591,7 @@ function App() {
         this.nextOffset = data.offset + data.albums.length;
         this.shownQuery = data.query;
         this.searched = true;
+        if (data.libraryOk) this.loadOwned(data.albums);
       } catch (e) {
         if (mine !== seq) return;
         this.albums = [];
@@ -820,6 +637,7 @@ function App() {
         if (mine !== artistSeq) return;
         this.artist = data;
         this.artistGroup = ['albums', 'eps', 'singles', 'more'].find((g) => data.albums.some((a) => a.group === g)) || 'albums';
+        if (data.libraryOk) this.loadOwned(this.gridAlbums()); // the tab on screen; another tab asks when opened
       } catch (e) {
         if (mine === artistSeq) this.artistError = e.message;
       } finally {
@@ -868,8 +686,10 @@ function App() {
         if (mine !== seq) return;
         // MusicBrainz can shift between pages; never show an album twice.
         const seen = new Set(this.albums.map((a) => a.id));
-        this.albums = this.albums.concat(data.albums.filter((a) => !seen.has(a.id)));
+        const added = data.albums.filter((a) => !seen.has(a.id));
+        this.albums = this.albums.concat(added);
         this.libraryOk = this.libraryOk && data.libraryOk;
+        if (this.libraryOk) this.loadOwned(added);
         this.hasMore = data.hasMore;
         this.nextOffset = data.offset + data.albums.length;
       } catch (e) {
@@ -888,7 +708,7 @@ function App() {
 
     // previewPlaylist reads the link the way SoulSync does, then has SoulSync read the
     // playlist, so the person sees what they are asking for. Only playlists: albums are
-    // found by searching, and requested from Lidarr.
+    // found by searching.
     async previewPlaylist(q, mine) {
       this.pl = null;
       this.plAll = false;
@@ -1019,10 +839,8 @@ function App() {
       this.requestNote = '';
       this.requestError = '';
       this.requesting = false;
-      this.picking = false;
+      this.reqDialog = false;
       this.picked = {};
-      this.pickNote = '';
-      this.pickError = '';
       this.detailLoading = true;
       this.coverLoaded = false;
       this.selected = card;
@@ -1037,9 +855,14 @@ function App() {
         if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
         const d = await res.json();
         if (mine === detailSeq) this.detail = d;
-        // Keep the card behind the sheet in step with what Lidarr just said.
+        // Keep the card behind the sheet in step with what SoulSync just said.
         const card = this.albums.find((a) => a.id === id) || (this.artist && this.artist.albums.find((a) => a.id === id));
         if (card && d.libraryOk) card.status = d.status;
+        if (d.libraryOk && d.library) {
+          this.owned = Object.assign({}, this.owned, {
+            [id]: { have: d.library.tracksHave, total: d.library.tracksTotal, complete: d.status === 'available' },
+          });
+        }
       } catch (e) {
         if (mine === detailSeq) this.detailError = e.message;
       } finally {
@@ -1047,95 +870,110 @@ function App() {
       }
     },
 
-    // request asks Lidarr to get the open album: add it if need be, monitor it and
-    // search for it, so a download starts if a release is found. The header proves the call came from this page: the
-    // server refuses a write without it.
-    async request() {
-      if (this.requesting || !this.selected || !this.detail || !this.detail.canRequest) return;
-      const id = this.selected.id;
-      this.requesting = true;
+    // --- the request dialog: what of the open album to ask for ---
+    //
+    // As Seerr does for a series' seasons: Request opens a list of the tracks, none
+    // ticked. Every missing one is a request for the album; fewer is a request for
+    // those tracks. Either way they go onto the asker's SoulSync
+    // wishlist once an approver says yes (at once for an approver's own).
+
+    // pickable: a track that can be asked for: not in the library, and with a
+    // recording ID to name it by.
+    pickable(t) {
+      return !!t.recording && t.hasFile !== true;
+    },
+
+    missingTracks() {
+      return this.tracks().filter((t) => this.pickable(t));
+    },
+
+    openRequestDialog() {
+      if (!this.detail || !this.detail.canRequest) return;
+      this.picked = {}; // nothing ticked: what to ask for is the asker's choice
       this.requestError = '';
-      this.requestNote = '';
-      try {
-        // The request carries what the card already showed: the artist's ID and the
-        // names for the approver's queue.
-        const v = this.view();
-        const res = await api('/api/album/' + id + '/request', {
-          method: 'POST',
-          headers: { 'X-Albumarr': '1', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ artistId: v.artistId, title: v.title, artist: v.artist }),
-        });
-        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-        const data = await res.json();
-        if (!this.selected || this.selected.id !== id) return;
-        this.requestNote = {
-          added: 'Requested.',
-          pending: 'Requested. An approver will look at it first.',
-          added_unsearched: 'Requested, but it could not be started right now. Try again in a moment.',
-        }[data.result] || 'This album is already on its way.';
-        await this.loadDetail(id);
-      } catch (e) {
-        if (this.selected && this.selected.id === id) this.requestError = e.message;
-      } finally {
-        this.requesting = false;
-      }
+      this.reqDialog = true;
     },
 
-    // --- some tracks of the open album ---
-
-    // mayPick: tracks of this album can be asked for one by one. They go to
-    // SoulSync, so like playlists they do not need Lidarr (canPickTracks says
-    // SoulSync is there and the track list names its recordings).
-    mayPick() {
-      return !!this.detail && this.detail.canPickTracks && this.mayRequestPlaylist();
-    },
-
-    startPicking() {
-      this.picking = true;
-      this.picked = {};
-      this.pickNote = '';
-      this.pickError = '';
-    },
-
-    stopPicking() {
-      this.picking = false;
-      this.picked = {};
-      this.pickError = '';
+    closeRequest() {
+      if (this.requesting) return;
+      this.reqDialog = false;
+      this.requestError = '';
     },
 
     togglePick(t) {
-      if (!this.picking || !t.recording) return;
-      this.picked[t.recording] = !this.picked[t.recording];
+      if (!this.pickable(t)) return;
+      this.picked = Object.assign({}, this.picked, { [t.recording]: !this.picked[t.recording] });
     },
 
     pickCount() {
       return Object.values(this.picked).filter(Boolean).length;
     },
 
-    // requestPicked asks for the ticked tracks. They go to the asker's own SoulSync
-    // wishlist, after an approver says yes (at once for an approver's own).
-    async requestPicked() {
-      if (this.pickBusy || !this.selected || !this.pickCount()) return;
+    allMissingPicked() {
+      const m = this.missingTracks();
+      return m.length > 0 && m.every((t) => this.picked[t.recording]);
+    },
+
+    pickAll(on) {
+      const picked = {};
+      if (on) this.missingTracks().forEach((t) => { picked[t.recording] = true; });
+      this.picked = picked;
+    },
+
+    discMissing(g) {
+      return g.tracks.filter((t) => this.pickable(t));
+    },
+
+    // discPicked: 'all', 'some' or 'none' of a disc's missing tracks are ticked.
+    discPicked(g) {
+      const m = this.discMissing(g);
+      const n = m.filter((t) => this.picked[t.recording]).length;
+      return n === 0 ? 'none' : n === m.length ? 'all' : 'some';
+    },
+
+    pickDisc(g, on) {
+      const picked = Object.assign({}, this.picked);
+      this.discMissing(g).forEach((t) => { picked[t.recording] = on; });
+      this.picked = picked;
+    },
+
+    requestLabel() {
+      if (this.requesting) return 'Requesting…';
+      const n = this.pickCount();
+      if (!n) return 'Request';
+      if (this.allMissingPicked()) return 'Request album';
+      return 'Request ' + n + (n === 1 ? ' track' : ' tracks');
+    },
+
+    // confirmRequest sends what is ticked. Every missing track is the album (one
+    // pending request per album, and SoulSync skips what it already has); fewer is
+    // those tracks. The header proves the call came from this page.
+    async confirmRequest() {
+      if (this.requesting || !this.selected || !this.pickCount()) return;
       const id = this.selected.id;
+      const whole = this.allMissingPicked();
       const recordings = Object.keys(this.picked).filter((k) => this.picked[k]);
-      this.pickBusy = true;
-      this.pickError = '';
-      this.pickNote = '';
+      this.requesting = true;
+      this.requestError = '';
+      this.requestNote = '';
       try {
-        const data = await this.send('/api/album/' + id + '/tracks/request', { recordings });
+        const data = whole
+          ? await this.send('/api/album/' + id + '/request', {})
+          : await this.send('/api/album/' + id + '/tracks/request', { recordings });
         if (!this.selected || this.selected.id !== id) return;
-        const n = recordings.length === 1 ? 'The track' : 'The ' + recordings.length + ' tracks';
-        this.pickNote = {
-          added: n + (recordings.length === 1 ? ' is' : ' are') + ' on your wishlist and being looked for.',
+        const what = whole ? 'The album is' : recordings.length === 1 ? 'The track is' : 'The ' + recordings.length + ' tracks are';
+        this.requestNote = {
+          added: what + ' on your wishlist in SoulSync and being looked for.',
           pending: 'Requested. An approver will look at it first.',
-          added_unsearched: n + (recordings.length === 1 ? ' is' : ' are') + ' on your wishlist. The search starts with the next run.',
+          added_unsearched: what + ' on your wishlist in SoulSync. The search starts with its next run.',
+          exists: 'This album is already in the library.',
         }[data.result] || 'Requested.';
-        this.picking = false;
-        this.picked = {};
+        this.reqDialog = false;
+        await this.loadDetail(id);
       } catch (e) {
-        if (this.selected && this.selected.id === id) this.pickError = e.message;
+        if (this.selected && this.selected.id === id) this.requestError = e.message;
       } finally {
-        this.pickBusy = false;
+        this.requesting = false;
       }
     },
 
@@ -1167,7 +1005,7 @@ function App() {
         history.replaceState(null, '', location.pathname + '#/requests');
       }
       const page = PAGE_OF_HASH[location.hash];
-      if (page === 'settings') this.settingsTab = TAB_OF_HASH[location.hash] || 'lidarr';
+      if (page === 'settings') this.settingsTab = TAB_OF_HASH[location.hash] || 'notifications';
       if (page) {
         if (this.selected) {
           detailSeq++;
@@ -1297,11 +1135,7 @@ function App() {
     async fetchRequests(scope) {
       const res = await api('/api/requests?scope=' + scope, { cache: 'no-store' });
       if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-      const body = await res.json();
-      // Lidarr's view of the approved ones, by album: merged, so a page that asked
-      // about fewer albums does not wipe what another list showed.
-      this.prog = Object.assign({}, this.prog, body.progress || {});
-      return body.requests;
+      return (await res.json()).requests;
     },
 
     // loadRequests fetches what this person may see: their own; with approving
@@ -1332,15 +1166,12 @@ function App() {
       }
     },
 
-    // kind puts a request in one of the filters, each in exactly one: approved means
-    // approved and not yet on its way; processing is in the download queue.
+    // kind puts a request in one of the filters, each in exactly one. What happens
+    // after approval is SoulSync's to show: approved means it is in SoulSync, failed
+    // that SoulSync was busy and starts on it with its next run.
     kind(r) {
       if (r.state !== 'approved') return r.state;
-      const p = this.prog[r.albumId];
-      if (r.lidarrResult === 'added_unsearched' || (p && p.stage === 'stalled')) return 'failed';
-      if (p && p.status === 'available') return 'available';
-      if (p && p.stage) return 'processing';
-      return 'approved';
+      return r.lidarrResult === 'added_unsearched' ? 'failed' : 'approved';
     },
 
     // shown is the list as filtered and sorted. Last modified is when it was last
@@ -1358,7 +1189,7 @@ function App() {
     },
 
     filterLabel() {
-      return { all: 'All', pending: 'Pending', approved: 'Approved', processing: 'Processing', failed: 'Failed', declined: 'Declined', available: 'Available' }[this.filter];
+      return { all: 'All', pending: 'Pending', approved: 'Approved', failed: 'Starting later', declined: 'Declined' }[this.filter];
     },
 
     // openRequest opens the album's sheet over the current page.
@@ -1440,7 +1271,7 @@ function App() {
     },
 
     // remove asks twice, since a record cannot be brought back: the first press
-    // turns the button into the question. Only the record goes; Lidarr is untouched.
+    // turns the button into the question. Only the record goes; SoulSync is untouched.
     async remove(r) {
       if (this.busy[r.id]) return;
       if (this.deleting !== r.id) {
@@ -1472,8 +1303,8 @@ function App() {
       this.declining = null;
     },
 
-    // approve asks the server to approve: that is what makes Lidarr add, monitor and
-    // search for the album, so it is a real action and says what it did. fromSheet
+    // approve asks the server to approve: that is what hands the request to SoulSync,
+    // so it is a real action and says what it did. fromSheet
     // refreshes the open sheet instead of the queue.
     async approve(r, fromSheet) {
       if (this.busy[r.id]) return;
@@ -1483,7 +1314,7 @@ function App() {
       try {
         const out = await this.send('/api/requests/' + r.id + '/approve');
         this.notice = out.result === 'added_unsearched'
-          ? 'Approved ' + r.title + ', but it could not be started.'
+          ? 'Approved ' + r.title + '. SoulSync was busy, so it starts with its next run.'
           : 'Approved ' + r.title + '.';
         await this.afterDecision(r, fromSheet);
       } catch (e) {
@@ -1523,34 +1354,20 @@ function App() {
       else this.refreshPendingCount();
     },
 
-    // An approved request follows Lidarr: searching, downloading 42%, importing,
-    // available. Without an answer from Lidarr it is just "Approved".
+    // reqStateLabel is the request's own state. Once approved it is in SoulSync,
+    // whose own pages show how the download goes.
     reqStateLabel(r) {
-      const p = r.state === 'approved' ? this.prog[r.albumId] : null;
-      if (p) {
-        if (p.status === 'available') return 'Available';
-        const stage = { downloading: 'Downloading', paused: 'Paused', queued: 'Queued', importing: 'Importing', stalled: 'Needs attention' }[p.stage];
-        if (stage) return stage;
-        if (p.status === 'requested') return 'Searching';
-        if (p.status === 'notfound') return 'Not found yet';
-        if (p.status === 'processing') return 'Downloading';
-      }
       return { pending: 'Waiting for approval', approved: 'Approved', declined: 'Declined' }[r.state] || r.state;
     },
 
     reqStateClass(r) {
-      const p = r.state === 'approved' ? this.prog[r.albumId] : null;
-      if (p) {
-        if (p.stage === 'stalled') return 'notfound';
-        if (['available', 'processing', 'requested', 'notfound'].includes(p.status)) return p.status;
-      }
       return r.state;
     },
 
     // --- issues ---
 
     // loadIssues asks the server what is wrong. fresh runs the checks again now
-    // (they talk to Lidarr), otherwise a recent answer will do. quiet only updates
+    // (they talk to SoulSync), otherwise a recent answer will do. quiet only updates
     // the count in the nav, for the page load and after a save.
     async loadIssues(fresh, quiet) {
       if (this.issuesChecking) return;
@@ -1662,11 +1479,53 @@ function App() {
     },
 
 
-    // shownStatus: "In Lidarr" is not shown. It means Lidarr knows the album but is not
-    // looking for it, which to a person is the same as not having asked: the Request
-    // button says what they can do, and naming Lidarr only confuses.
+    // shownStatus: whether a status has a chip at all.
     shownStatus(s) {
-      return !!s && s !== 'inlidarr';
+      return !!s && !!STATUS_LABELS[s];
+    },
+
+    // loadOwned asks, after the cards are on screen, how much of each album is in
+    // the library: track by track, which a search alone cannot tell. Albums already
+    // asked about are not asked again; at most 60 go in one question.
+    async loadOwned(list) {
+      const ids = list.map((a) => a.id).filter((id) => !(id in this.owned) && !ownedAsking.has(id));
+      for (let i = 0; i < ids.length; i += 60) {
+        const chunk = ids.slice(i, i + 60);
+        chunk.forEach((id) => ownedAsking.add(id));
+        try {
+          const res = await api('/api/library/owned?ids=' + chunk.join(','), { cache: 'no-store' });
+          if (!res.ok) throw new Error(res.statusText);
+          const data = await res.json();
+          if (!data.libraryOk) this.libraryOk = false;
+          // An album with no answer (no details to read) is remembered as unknown,
+          // so it is not asked about again and shows no chip.
+          const next = Object.assign({}, this.owned);
+          chunk.forEach((id) => { next[id] = data.albums[id] || null; });
+          this.owned = next;
+        } catch (e) {
+          this.libraryOk = false;
+        } finally {
+          chunk.forEach((id) => ownedAsking.delete(id));
+        }
+      }
+    },
+
+    // ownedPending: the library has not answered for this card yet, so a skeleton
+    // pill holds the chip's place. A library that cannot be asked shows none.
+    ownedPending(a) {
+      const lib = this.artist ? this.artist.libraryOk : this.libraryOk;
+      return lib && this.libraryOk && !(a.id in this.owned);
+    },
+
+    // cardChip is what a card shows: waiting for approval first, then how much of
+    // it is in the library: all of it, some ("4/12"), or nothing.
+    cardChip(a) {
+      if (a.status === 'pending') return { cls: 'pending', label: STATUS_LABELS.pending };
+      const o = this.owned[a.id];
+      if (!o) return null;
+      if (o.complete) return { cls: 'available', label: STATUS_LABELS.available };
+      if (o.have > 0 && o.total > 0) return { cls: 'partial', label: o.have + '/' + o.total };
+      return null;
     },
 
     statusLabel(s) {

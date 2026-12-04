@@ -282,11 +282,8 @@ h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.03em; }
 }
 .status-pill .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--pill-color); }
 .status-pill.available { --pill-color: var(--green); --pill-bg: var(--green-bg); --pill-border: var(--green-bd); }
-.status-pill.processing { --pill-color: var(--amber); --pill-bg: var(--amber-bg); --pill-border: var(--amber-bd); }
-.status-pill.requested { --pill-color: var(--cyan); --pill-bg: var(--cyan-bg); --pill-border: var(--cyan-bd); }
-.status-pill.inlidarr { --pill-color: var(--muted); --pill-bg: var(--neutral-bg); --pill-border: var(--neutral-bd); }
+.status-pill.partial { --pill-color: var(--amber); --pill-bg: var(--amber-bg); --pill-border: var(--amber-bd); letter-spacing: .02em; }
 .status-pill.pending { --pill-color: var(--accent-text); --pill-bg: var(--violet-bg); --pill-border: var(--violet-bd); }
-.status-pill.notfound { --pill-color: var(--red-text); --pill-bg: var(--red-bg); --pill-border: var(--red-bd); }
 
 /* On a cover, the pills sit in the corners: type on top, status below. */
 .cover-kind { position: absolute; top: 8px; left: 8px; }
@@ -336,23 +333,46 @@ h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.03em; }
 .tracklist .have.off { color: var(--faint); }
 .tracklist li.missing .name { color: var(--muted-2); }
 .tracklist .track-artist { color: var(--faint); }
-.tracklist.picking li { cursor: pointer; }
-.tracklist.picking li.picked { background: oklch(0.55 0.2 290 / .1); }
-.tracklist .num.pick { text-align: center; }
-.tracklist .num.pick input { width: 17px; height: 17px; accent-color: oklch(0.6 0.2 290); vertical-align: -3px; cursor: pointer; }
-.btn.small { padding: 6px 14px; font-size: 13px; border-radius: 8px; }
-/* the picked-tracks bar stays in view while the list scrolls under it */
-.pick-bar {
-  position: sticky; bottom: 16px; z-index: 5; margin-top: 16px; padding: 12px 14px;
-  border: 1px solid var(--border-2); border-radius: 14px; background: var(--surface-solid);
-  box-shadow: 0 8px 28px oklch(0 0 0 / .28); display: grid; gap: 8px;
-}
-.pick-bar-row { display: flex; align-items: center; gap: 10px; }
-.pick-count { flex: 1; font-size: 14px; font-weight: 600; }
 .req-picked { font-size: 12px; color: var(--faint); margin-top: 2px; overflow-wrap: anywhere; }
 .kind-pill.tracks { background: oklch(0.55 0.17 250 / .92); }
+
+/* The request dialog: what of the album to ask for. A centred card on a wide
+   screen, a sheet from the bottom on a phone, above the tab bar. */
+.dialog-backdrop {
+  position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 24px;
+  background: oklch(0 0 0 / .45); backdrop-filter: blur(2px);
+}
+.dialog {
+  width: min(560px, 100%); max-height: min(78vh, 760px); display: flex; flex-direction: column;
+  border: 1px solid var(--border-2); border-radius: 16px; background: var(--surface-solid);
+  box-shadow: 0 20px 60px oklch(0 0 0 / .45); overflow: hidden;
+}
+.dialog-head { padding: 18px 20px 10px; }
+.dialog-head h2 { margin: 0; font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
+.dialog-head p { margin: 2px 0 0; font-size: 13px; }
+.dialog-all { padding: 10px 20px 12px; border-bottom: 1px solid var(--border); font-weight: 600; color: var(--text); }
+.dialog-body { overflow-y: auto; padding: 6px 12px 10px; }
+.disc-toggle { padding: 12px 8px 4px; font-weight: 600; color: var(--text); }
+.pick-list { list-style: none; margin: 0; padding: 0; }
+.pick-list li .toggle {
+  display: grid; grid-template-columns: 18px 28px 1fr auto; gap: 10px; align-items: center;
+  padding: 9px 8px; border-radius: 8px; color: var(--text); font-size: 14px;
+}
+.pick-list li .toggle:hover { background: var(--btn-hover); }
+.pick-list .num { color: var(--faint); font-variant-numeric: tabular-nums; text-align: right; }
+.pick-list .name { overflow-wrap: anywhere; }
+.pick-list li.owned .toggle { color: var(--muted-2); cursor: default; }
+.pick-list li.owned .toggle:hover { background: none; }
+.dialog-foot {
+  display: flex; justify-content: flex-end; gap: 10px; padding: 12px 20px 16px;
+  border-top: 1px solid var(--border); flex-wrap: wrap;
+}
+.dialog > .error-text { padding: 8px 20px 0; }
 @media (max-width: 640px) {
-  .pick-bar { bottom: calc(84px + env(safe-area-inset-bottom)); }
+  .dialog-backdrop { place-items: end stretch; padding: 0; }
+  .dialog { width: 100%; max-height: 88vh; border-radius: 18px 18px 0 0; border-bottom: none; }
+  .dialog-foot { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+  .dialog-foot .btn { flex: 1; }
 }
 
 @media (max-width: 640px) {
@@ -625,7 +645,9 @@ main.account { padding-bottom: calc(100px + env(safe-area-inset-bottom)); }
   .req-delete { display: none; }
 }
 /* the sheet's Request button fills the width, as the main action of the sheet */
-.request > .btn.primary { align-self: stretch; padding: 13px 18px; font-size: 16px; }
+.request > .btn.primary, .request > .btn.in-library { align-self: stretch; padding: 13px 18px; font-size: 16px; }
+/* the album is complete: the button stays where it always is, greyed, with nothing to do */
+.request > .btn.in-library:disabled { opacity: 1; color: var(--muted); background: var(--btn-bg); border-color: var(--border); cursor: default; }
 .artist-head { display: flex; align-items: center; gap: 16px; }
 .artist-head-text { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .artist-photo { flex: none; width: 96px; height: 96px; border-radius: 50%; object-fit: cover; background: var(--photo-bg); border: 1px solid var(--border); box-shadow: 0 6px 20px rgba(0,0,0,.45); }
@@ -641,6 +663,8 @@ main.account { padding-bottom: calc(100px + env(safe-area-inset-bottom)); }
   background-size: 200% 100%; animation: sk-shimmer 1.4s ease-in-out infinite;
 }
 @keyframes sk-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+/* where a card's library chip will be, while the library is asked */
+.sk-status { display: block; width: 52px; height: 20px; border-radius: 999px; opacity: .85; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
 @media (prefers-reduced-motion: reduce) { .sk-block, .sk-line { animation: none; } }
 .poster-card.sk { cursor: default; pointer-events: none; }
 .sk-cover { aspect-ratio: 1 / 1; border-radius: 12px; border: 1px solid var(--border); }

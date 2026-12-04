@@ -1,17 +1,16 @@
-// albumarr: a small request frontend for Lidarr. Search for an album, see at a
-// glance whether it is already in the library, being downloaded, requested, or
-// could not be found, and open it for details and a track list. Its one write
-// is requesting an album: Lidarr adds it (and its artist, unmonitored),
-// monitors it and searches for it, so a download starts if a release is found.
-// Requesting is off unless Lidarr's root folder and profiles are configured.
+// albumarr: a small request front end for SoulSync. Search for an album, see at a
+// glance whether it is already in the library, and open it for details and a
+// track list. Ask for the whole album, some of its tracks, or a pasted playlist:
+// once an approver says yes it goes to SoulSync, onto the asker's own wishlist
+// (or as their playlist), and SoulSync does the rest.
 //
 // Three sources, each doing what it is best at: MusicBrainz answers searches,
 // Lidarr's hosted metadata service gives an album's details and tracks (and
-// its image CDN the covers), and your own Lidarr says what you already have.
+// its image CDN the covers), and SoulSync says what is already in the library.
 //
-// Lidarr is configured on the settings page; any setting can instead be pinned
-// by an environment variable, which locks it on the page (see the README). There is
-// login (authy): a local account, or OIDC, with roles from groups.
+// SoulSync is set by environment variables (see the README); the notification
+// settings are on the settings page, where an environment variable can pin any
+// of them. There is login (authy): a local account, or OIDC, with roles from groups.
 // With the login switched off the server binds to loopback only by default.
 package main
 
@@ -27,8 +26,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -42,14 +39,12 @@ import (
 	"github.com/Miista/albumarr/internal/db"
 	"github.com/Miista/albumarr/internal/httplog"
 	"github.com/Miista/albumarr/internal/issues"
-	"github.com/Miista/albumarr/internal/lidarr"
 	"github.com/Miista/albumarr/internal/lidarrmeta"
 	"github.com/Miista/albumarr/internal/musicbrainz"
 	"github.com/Miista/albumarr/internal/notify"
 	"github.com/Miista/albumarr/internal/requests"
 	"github.com/Miista/albumarr/internal/settings"
 	"github.com/Miista/albumarr/internal/soulsync"
-	"github.com/Miista/albumarr/internal/store"
 	"github.com/Miista/albumarr/internal/users"
 )
 
@@ -121,18 +116,17 @@ func main() {
 	if dataDir == "" {
 		dataDir = defaultDataDir
 	}
-	if _, set := os.LookupEnv("ALBUMARR_SETTING_LIDARR_METADATA_PROFILE_ID"); set {
-		logger.Warn().Msg("ALBUMARR_SETTING_LIDARR_METADATA_PROFILE_ID is no longer used: requested artists always get the metadata profile named \"None\", looked up in Lidarr")
+	for _, gone := range []string{"ALBUMARR_SETTING_LIDARR_URL", "ALBUMARR_SETTING_LIDARR_API_KEY", "ALBUMARR_SETTING_LIDARR_ROOT_FOLDER",
+		"ALBUMARR_SETTING_LIDARR_QUALITY_PROFILE_ID", "ALBUMARR_SETTING_LIDARR_WEB_URL", "ALBUMARR_SETTING_LIDARR_METADATA_PROFILE_ID"} {
+		if _, set := os.LookupEnv(gone); set {
+			logger.Warn().Msg(gone + " is no longer used: everything is requested from SoulSync")
+		}
 	}
 	database, err := db.Open(dataDir)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("cannot open the database in " + dataDir + permissionHint(err))
 	}
 	defer database.Close()
-	st, err := store.New(database)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("cannot read the settings from the database")
-	}
 	go backupLoop(ctx, logger, database, dataDir)
 
 	// Login. authy is on unless ALBUMARR_AUTH_DISABLED=true: with no ALBUMARR_OIDC_*
@@ -162,45 +156,43 @@ func main() {
 		logger.Warn().Msg("ALBUMARR_ROLE_ADMIN_GROUP is not set: no one signing in through OIDC is an admin, only the local account (if enabled)")
 	}
 
-	library := &lidarr.Live{}
-	cat := catalog.New(mb, lidarrmeta.New(metaURL), library)
-	service := settings.NewService(st, library, cat, logger)
-	func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		service.Reload(ctx)
-	}()
-	mux := http.NewServeMux()
-	flow := requests.NewService(requests.NewStore(database), cat)
-	// Playlists go to SoulSync, when one is configured. Albums always go to Lidarr.
+	// Everything is requested from SoulSync: albums and their tracks onto the
+	// requester's wishlist, playlists as their mirrors. SoulSync also says what is
+	// already in the library.
 	soulsyncURL := os.Getenv("ALBUMARR_SETTING_SOULSYNC_URL")
 	if soulsyncURL != "" {
 		requireHTTPURL(logger, "ALBUMARR_SETTING_SOULSYNC_URL", soulsyncURL)
 	}
 	soul := soulsync.New(soulsyncURL, os.Getenv("ALBUMARR_SETTING_SOULSYNC_API_KEY"))
-	if soulsyncURL != "" && !soul.Enabled() {
-		logger.Warn().Msg("ALBUMARR_SETTING_SOULSYNC_URL is set without ALBUMARR_SETTING_SOULSYNC_API_KEY: playlist requests are off")
-	} else if soul.Enabled() {
-		// albumarr saves playlists for other people's profiles, which only an admin
-		// key may. A read key turns playlist requests off; a SoulSync that does not
-		// answer yet is not held against the key, and the Issues page checks again.
+	switch {
+	case soulsyncURL == "":
+		logger.Warn().Msg("ALBUMARR_SETTING_SOULSYNC_URL is not set: nothing can be requested, and what is in the library is not shown")
+	case !soul.Enabled():
+		logger.Warn().Msg("ALBUMARR_SETTING_SOULSYNC_URL is set without ALBUMARR_SETTING_SOULSYNC_API_KEY: requests are off")
+	default:
+		// albumarr saves requests for other people's profiles, which only an admin
+		// key may. A read key turns requests off; a SoulSync that does not answer
+		// yet is not held against the key, and the Issues page checks again.
 		func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			switch err := soul.Check(ctx); {
 			case errors.Is(err, soulsync.ErrReadOnlyKey):
-				logger.Error().Msg("ALBUMARR_SETTING_SOULSYNC_API_KEY is a read-only key: playlist requests are off until it is an admin key")
+				logger.Error().Msg("ALBUMARR_SETTING_SOULSYNC_API_KEY is a read-only key: requests are off until it is an admin key")
 			case err != nil:
-				logger.Warn().Err(err).Msg("could not check SoulSync's API key; playlist requests stay on, see the Issues page")
+				logger.Warn().Err(err).Msg("could not check SoulSync's API key; requests stay on, see the Issues page")
 			}
 		}()
 	}
+
+	cat := catalog.New(mb, lidarrmeta.New(metaURL), soul)
+	mux := http.NewServeMux()
+	flow := requests.NewService(requests.NewStore(database))
 	flow.SetPlaylists(soul, known)
-	flow.SetAlbums(cat) // some tracks of an album, to the requester's SoulSync wishlist
+	flow.SetAlbums(cat)
 	authn := auth.New(roles, known, logger)
 
-	// Notifications through ntfy. Sending happens in a worker, never in a request;
-	// the poller tells requesters when an approved album has arrived.
+	// Notifications through ntfy. Sending happens in a worker, never in a request.
 	ntfyStore, err := notify.NewStore(database)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("cannot read the notification settings from the database")
@@ -210,22 +202,12 @@ func main() {
 	dispatcher := notify.NewDispatcher(notifySettings, ntfyStore, ntfy, logger)
 	flow.SetObserver(dispatcher)
 	go dispatcher.Run(ctx)
-	poller := notify.NewPoller(flow.Store(), arrivals{albums: cat, playlists: soul, records: flow.Store()}, notifySettings, dispatcher, logger)
-	if raw := os.Getenv("ALBUMARR_NOTIFICATIONS_CHECK_EVERY"); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil {
-			logger.Fatal().Msg("ALBUMARR_NOTIFICATIONS_CHECK_EVERY must be a duration like 5m or 90s")
-		}
-		poller.SetEvery(d)
-	}
-	go poller.Run(ctx)
 
-	// Live checks against Lidarr, remembered briefly: the nav asks on every page load.
-	problems := issues.Combine(30*time.Second, service, authn, notifySettings, soul)
+	// Live checks, remembered briefly: the nav asks on every page load.
+	problems := issues.Combine(30*time.Second, authn, notifySettings, soul)
 	covers := coverart.New(coverURL)
 	cat.SetPhotos(covers)
-	api.New(cat, covers, service, authn, known, flow, problems, logger).
-		Progress(cat).
+	api.New(cat, covers, authn, known, flow, problems, logger).
 		Artists(cat).
 		Playlists(flow).
 		Notifications(notifySettings, notify.NewUserSettings(ntfyStore, notifySettings, ntfy, logger)).
@@ -256,7 +238,7 @@ func main() {
 	go func() {
 		logger.Info().Msg(fmt.Sprintf("starting albumarr %s on %s, settings in %s", version, addr, dataDir))
 		if gate == nil && !isLoopback(addr) {
-			logger.Warn().Msg("listening beyond loopback with no login: anyone who can reach this port can search your Lidarr, request albums and change its settings" + readOnlyHint())
+			logger.Warn().Msg("listening beyond loopback with no login: anyone who can reach this port can request albums into your SoulSync and change albumarr's settings" + readOnlyHint())
 		}
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Fatal().Err(err).Msg("server stopped")
@@ -268,55 +250,6 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
-}
-
-// arrivals answers the poller's "is it here yet?" for both kinds of request: an
-// album asks Lidarr, a playlist asks SoulSync whether every track is in the library
-// (or needs a match by hand, which waiting does not fix).
-type arrivals struct {
-	albums    notify.Availability
-	playlists *soulsync.Client
-	records   *requests.Store
-}
-
-func (a arrivals) Available(ctx context.Context, id string) (bool, error) {
-	if strings.HasPrefix(id, requests.TracksPrefix) {
-		return a.tracksArrived(ctx, id)
-	}
-	if !strings.HasPrefix(id, requests.PlaylistPrefix) {
-		return a.albums.Available(ctx, id)
-	}
-	rec, found, err := a.records.LastApproved(id)
-	if err != nil || !found || rec.Target == "" || !a.playlists.Enabled() {
-		return false, err
-	}
-	st, err := a.playlists.Status(ctx, rec.Target)
-	if err != nil {
-		return false, err
-	}
-	return st.Complete(), nil
-}
-
-// tracksArrived reports whether every requested track has left the requester's
-// SoulSync wishlist, which a track does once it is downloaded.
-func (a arrivals) tracksArrived(ctx context.Context, id string) (bool, error) {
-	rec, found, err := a.records.LastApproved(id)
-	if err != nil || !found || rec.Wish == nil || !a.playlists.Enabled() {
-		return false, err
-	}
-	profile, err := strconv.ParseInt(rec.Target, 10, 64)
-	if err != nil || profile <= 0 {
-		return false, nil
-	}
-	ids := make([]string, 0, len(rec.Wish.Tracks))
-	for _, t := range rec.Wish.Tracks {
-		ids = append(ids, t.Recording)
-	}
-	waiting, err := a.playlists.Wishing(ctx, profile, ids)
-	if err != nil {
-		return false, err
-	}
-	return len(waiting) == 0, nil
 }
 
 // readOnlyHint tells the operator how to stop the settings page being used by

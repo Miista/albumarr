@@ -97,27 +97,6 @@ type Playlist struct {
 	Tracks []Track `json:"tracks"`
 }
 
-// Status is where a mirrored playlist's tracks are, by SoulSync's track status
-// (in_library, wishlisted, needs_match, missing, unchecked).
-type Status struct {
-	Counts map[string]int
-}
-
-// Total is how many tracks the playlist has.
-func (s Status) Total() int {
-	n := 0
-	for _, c := range s.Counts {
-		n += c
-	}
-	return n
-}
-
-// Complete reports whether nothing is still on its way: every track is in the
-// library or needs a match by hand, which no amount of waiting fixes.
-func (s Status) Complete() bool {
-	return s.Total() > 0 && s.Counts["unchecked"]+s.Counts["missing"]+s.Counts["wishlisted"] == 0
-}
-
 // Reading a link can take long: a big Deezer playlist resolves every album for its
 // track numbers. Everything else is quick.
 const (
@@ -460,66 +439,52 @@ func (c *Client) AddWish(ctx context.Context, profile int64, w Wish) error {
 	return c.callAs(ctx, http.MethodPost, "/api/v1/wishlist/process", profile, map[string]any{}, nil)
 }
 
-// Wishing reports which of the recordings are still on the profile's wishlist:
-// a track leaves it once it is downloaded. SoulSync keys a second album's copy
-// of a track "<id>::<album>", so that counts as the track too.
-func (c *Client) Wishing(ctx context.Context, profile int64, recordings []string) (map[string]bool, error) {
-	if !c.Enabled() {
-		return nil, ErrNotConfigured
-	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
-	defer cancel()
-	want := map[string]bool{}
-	for _, r := range recordings {
-		want[r] = true
-	}
-	out := map[string]bool{}
-	for page := 1; page <= 50; page++ {
-		var res struct {
-			Data struct {
-				Tracks []struct {
-					TrackID        string `json:"track_id"`
-					SpotifyTrackID string `json:"spotify_track_id"`
-				} `json:"tracks"`
-			} `json:"data"`
-			Pagination struct {
-				TotalPages int `json:"total_pages"`
-			} `json:"pagination"`
-		}
-		path := fmt.Sprintf("/api/v1/wishlist?page=%d&limit=200", page)
-		if err := c.callAs(ctx, http.MethodGet, path, profile, nil, &res); err != nil {
-			return nil, err
-		}
-		for _, t := range res.Data.Tracks {
-			id, _, _ := strings.Cut(firstOf(t.SpotifyTrackID, t.TrackID), "::")
-			if want[id] {
-				out[id] = true
-			}
-		}
-		if page >= res.Pagination.TotalPages {
-			break
-		}
-	}
-	return out, nil
+// Named is an album or a track by its name and its artist, as SoulSync's
+// library check matches them.
+type Named struct {
+	Name   string `json:"name"`
+	Artist string `json:"artist"`
 }
 
-// Status reads where a mirrored playlist's tracks are.
-func (c *Client) Status(ctx context.Context, mirrorID string) (Status, error) {
+// LibraryCheck asks SoulSync which albums and tracks are already in the
+// library, by name and artist, the way its own search page badges results
+// (POST /api/enhanced-search/library-check). The answers are in the order asked.
+// It matches by name because the library mostly carries no MusicBrainz IDs.
+func (c *Client) LibraryCheck(ctx context.Context, albums, tracks []Named) (albumsIn, tracksIn []bool, err error) {
 	if !c.Enabled() {
-		return Status{}, ErrNotConfigured
+		return nil, nil, ErrNotConfigured
 	}
-	if _, err := strconv.ParseInt(mirrorID, 10, 64); err != nil {
-		return Status{}, ErrBadLink
+	if len(albums) == 0 && len(tracks) == 0 {
+		return []bool{}, []bool{}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
+	if albums == nil {
+		albums = []Named{}
+	}
+	if tracks == nil {
+		tracks = []Named{}
+	}
 	var out struct {
-		StatusCounts map[string]int `json:"status_counts"`
+		Albums []bool `json:"albums"`
+		Tracks []struct {
+			InLibrary bool `json:"in_library"`
+		} `json:"tracks"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/api/mirrored-playlists/"+mirrorID, nil, &out); err != nil {
-		return Status{}, err
+	if err := c.call(ctx, http.MethodPost, "/api/enhanced-search/library-check", map[string]any{"albums": albums, "tracks": tracks}, &out); err != nil {
+		return nil, nil, err
 	}
-	return Status{Counts: out.StatusCounts}, nil
+	// The route answers an empty result when its own check fails, rather than an
+	// error: a short answer is no answer, not "nothing is in the library".
+	if len(out.Albums) != len(albums) || len(out.Tracks) != len(tracks) {
+		return nil, nil, fmt.Errorf("%w: the library check answered for %d of %d albums and %d of %d tracks",
+			ErrUnavailable, len(out.Albums), len(albums), len(out.Tracks), len(tracks))
+	}
+	tracksIn = make([]bool, len(out.Tracks))
+	for i, t := range out.Tracks {
+		tracksIn[i] = t.InLibrary
+	}
+	return out.Albums, tracksIn, nil
 }
 
 // call sends a request with the API key and decodes the answer. A 4xx carries

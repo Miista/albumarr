@@ -16,8 +16,8 @@ import (
 	"github.com/Miista/albumarr/internal/auth"
 	"github.com/Miista/albumarr/internal/catalog"
 	"github.com/Miista/albumarr/internal/coverart"
-	"github.com/Miista/albumarr/internal/lidarr"
 	"github.com/Miista/albumarr/internal/requests"
+	"github.com/Miista/albumarr/internal/soulsync"
 )
 
 const id1 = "b1392450-e666-3926-a536-22c65f834433"
@@ -31,12 +31,47 @@ type fakeCatalog struct {
 	detailCalls  int
 	lastDetailID string
 	lastOffset   int
+	owned        map[string]catalog.Ownership
+	ownedAsked   []string
+	ownedDown    bool
+}
+
+func TestOwnedPassesTheIDsAndAnswersPerAlbum(t *testing.T) {
+	fc := &fakeCatalog{owned: map[string]catalog.Ownership{id1: {Have: 4, Total: 12}}}
+	rec := get(newMux(fc, &fakeCovers{}), "/api/library/owned?ids="+id1+",%20,"+id1+"x")
+	if rec.Code != 200 || len(fc.ownedAsked) != 2 || fc.ownedAsked[0] != id1 {
+		t.Fatalf("%d asked %v", rec.Code, fc.ownedAsked)
+	}
+	if !strings.Contains(rec.Body.String(), `"`+id1+`":{"have":4,"total":12,"complete":false}`) || !strings.Contains(rec.Body.String(), `"libraryOk":true`) {
+		t.Errorf("%s", rec.Body)
+	}
+	fc.ownedDown = true
+	if rec := get(newMux(fc, &fakeCovers{}), "/api/library/owned?ids="+id1); !strings.Contains(rec.Body.String(), `"libraryOk":false`) {
+		t.Errorf("%s", rec.Body)
+	}
+	many := strings.Repeat(id1+",", catalog.MaxOwned+5)
+	get(newMux(fc, &fakeCovers{}), "/api/library/owned?ids="+many)
+	if len(fc.ownedAsked) != catalog.MaxOwned {
+		t.Errorf("asked %d, want at most %d", len(fc.ownedAsked), catalog.MaxOwned)
+	}
 }
 
 func (f *fakeCatalog) Search(_ context.Context, _ string, offset int) (catalog.SearchResult, error) {
 	f.searchCalls++
 	f.lastOffset = offset
 	return f.res, f.searchErr
+}
+
+func (f *fakeCatalog) Owned(_ context.Context, ids []string) (map[string]catalog.Ownership, bool) {
+	f.searchCalls++ // reaching it counts as reaching the catalog
+	f.ownedAsked = ids
+	out := map[string]catalog.Ownership{}
+	for _, id := range ids {
+		if o, ok := f.owned[id]; ok {
+			out[id] = o
+		}
+	}
+	return out, !f.ownedDown
 }
 
 func (f *fakeCatalog) Detail(_ context.Context, id string) (catalog.Detail, error) {
@@ -60,7 +95,7 @@ func (f *fakeCovers) Front(_ context.Context, id string, size int) ([]byte, stri
 
 func newMux(c Catalog, cv CoverFetcher) *http.ServeMux {
 	mux := http.NewServeMux()
-	New(c, cv, &fakeSettings{}, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(c, cv, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	return mux
 }
 
@@ -293,7 +328,7 @@ var sameOrigin = map[string]string{"X-Albumarr": "1"}
 // muxWith serves the API over a fake approval flow, as the given person.
 func muxWith(rq *fakeRequests, a Authenticator) *http.ServeMux {
 	mux := http.NewServeMux()
-	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, a, &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
+	New(&fakeCatalog{}, &fakeCovers{}, a, &fakeUsers{}, rq, &fakeIssues{}, zerolog.Nop()).Routes(mux)
 	return mux
 }
 
@@ -351,7 +386,6 @@ func TestRequestIsRefusedWithoutProofItCameFromThisPage(t *testing.T) {
 }
 
 func TestRequestErrorMapping(t *testing.T) {
-	rejected := &lidarr.RejectedError{Messages: []string{"Root folder '/secret/place' does not exist"}}
 	cases := []struct {
 		name string
 		err  error
@@ -362,9 +396,8 @@ func TestRequestErrorMapping(t *testing.T) {
 		{"not allowed", requests.ErrForbidden, http.StatusForbidden},
 		{"not in metadata", catalog.ErrNotInMetadata, http.StatusUnprocessableEntity},
 		{"unavailable", fmt.Errorf("%w: dial tcp 192.0.2.10:8686: refused", catalog.ErrUnavailable), http.StatusServiceUnavailable},
-		{"rejected by Lidarr", rejected, http.StatusBadGateway},
-		{"Lidarr lacks the None profile", fmt.Errorf("%w: Lidarr has no metadata profile named %q", lidarr.ErrBadSettings, "None"), http.StatusBadGateway},
-		{"something else", errors.New("lidarr /api/v1/album returned 401 Unauthorized"), http.StatusBadGateway},
+		{"SoulSync unavailable", fmt.Errorf("%w: dial tcp 192.0.2.10:8008: refused", soulsync.ErrUnavailable), http.StatusServiceUnavailable},
+		{"something else", errors.New("soulsync /api/v1/wishlist returned 401 Unauthorized"), http.StatusBadGateway},
 		{"a database error", errors.New("database is locked: /app/data/albumarr.db"), http.StatusBadGateway},
 	}
 	for _, c := range cases {

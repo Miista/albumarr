@@ -125,7 +125,8 @@ func (s *Server) playlistFailed(w http.ResponseWriter, r *http.Request, err erro
 		// Only approvers get here (a plain user's request just waits), and what to
 		// do about it is theirs or an admin's to do, so it is said in full.
 		s.log.Info().Msg(fmt.Sprintf("%s: %s", what, noProfile))
-		http.Error(w, noProfile.Error(), http.StatusConflict)
+		// 422, not 409: the page reads a 409 as "someone else decided it first".
+		http.Error(w, noProfile.Error(), http.StatusUnprocessableEntity)
 	case errors.Is(err, soulsync.ErrBadLink):
 		http.Error(w, "That link is not one albumarr can read. Paste a playlist link from Spotify, Apple Music, Deezer or YouTube.", http.StatusBadRequest)
 	case errors.Is(err, soulsync.ErrNotPlaylist):

@@ -1,9 +1,9 @@
 // Package catalog is albumarr's model of an album. What exists comes from two
 // places: MusicBrainz answers searches (its ranking is the best), and Lidarr's
 // hosted metadata service gives an album's details and track list in one
-// cached call. What you have comes from your own Lidarr: library state, the
-// download queue, and the tracks of a library album. Any one source being
-// unreachable degrades the answer — a missing chip, a missing track list —
+// cached call. What you have comes from SoulSync, which albumarr is a front for:
+// it says which albums and tracks are already in the library. Any one source
+// being unreachable degrades the answer — a missing chip, a missing track list —
 // instead of failing it.
 package catalog
 
@@ -14,13 +14,11 @@ import (
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/Miista/albumarr/internal/coverart"
-	"github.com/Miista/albumarr/internal/lidarr"
 	"github.com/Miista/albumarr/internal/lidarrmeta"
 	"github.com/Miista/albumarr/internal/musicbrainz"
+	"github.com/Miista/albumarr/internal/soulsync"
 )
 
 // ErrInvalidID is returned for an album ID that is not a MusicBrainz UUID.
@@ -29,16 +27,16 @@ var ErrInvalidID = errors.New("catalog: invalid album id")
 // ErrInvalidOffset is returned for a search offset outside 0..MaxOffset.
 var ErrInvalidOffset = errors.New("catalog: invalid search offset")
 
-// ErrRequestsDisabled is returned when albumarr has not been told where to put
-// requested albums in Lidarr, which is what switches requesting on.
+// ErrRequestsDisabled is returned when requesting is off: there is no SoulSync
+// to send requests to.
 var ErrRequestsDisabled = errors.New("catalog: requests are not enabled")
 
-// ErrNotInMetadata means Lidarr's metadata service does not know the album (a
-// very new MusicBrainz entry may not have reached it yet), so Lidarr cannot
-// add it.
-var ErrNotInMetadata = errors.New("catalog: album is not in Lidarr's metadata")
+// ErrNotInMetadata means the metadata service does not know the album (a very
+// new MusicBrainz entry may not have reached it yet), so there is no track list
+// to request from.
+var ErrNotInMetadata = errors.New("catalog: album is not in the metadata service")
 
-// ErrUnavailable means Lidarr or its metadata service could not be reached.
+// ErrUnavailable means the metadata service could not be reached.
 var ErrUnavailable = errors.New("catalog: a required service is unavailable")
 
 const (
@@ -47,22 +45,17 @@ const (
 	// MaxOffset is the furthest page a search can reach (ten pages): past that
 	// a query is better refined than paged through, and it bounds the load put
 	// on MusicBrainz.
-	MaxOffset  = 9 * PageSize
-	maxLookups = 6 // concurrent Lidarr library lookups per search
+	MaxOffset = 9 * PageSize
 )
 
-// Status is the chip shown on an album card. The empty value means "not in
-// Lidarr at all", which shows no chip.
+// Status is the chip shown on an album card. The empty value means nothing is
+// known about it, which shows no chip.
 type Status string
 
 const (
-	StatusNone       Status = ""
-	StatusAvailable  Status = "available"  // every track has a file
-	StatusProcessing Status = "processing" // an item for it is in the download queue
-	StatusRequested  Status = "requested"  // monitored, not searched yet
-	StatusNotFound   Status = "notfound"   // monitored and searched, but nothing was grabbed
-	StatusPending    Status = "pending"    // asked for, waiting for an approver; never set by DeriveStatus
-	StatusInLidarr   Status = "inlidarr"   // in Lidarr, not monitored: Lidarr is not looking for it; a request makes it
+	StatusNone      Status = ""
+	StatusAvailable Status = "available" // SoulSync says it is in the library
+	StatusPending   Status = "pending"   // asked for, waiting for an approver; set by the requests flow
 )
 
 // Album is one search result as the frontend renders it.
@@ -99,70 +92,36 @@ type Photos interface {
 	Photo(ctx context.Context, artistID, rawURL string, width int) ([]byte, string, error)
 }
 
-// Library is the part of the Lidarr client the catalog uses.
+// Library says what is already in the library, by name and artist (SoulSync's
+// library check). The answers are in the order asked.
 type Library interface {
-	AlbumByForeignID(ctx context.Context, foreignID string) (*lidarr.AlbumState, error)
-	QueuedAlbumIDs(ctx context.Context) (map[int]bool, error)
-	ArtistAlbumStates(ctx context.Context, artistMBID string) (map[string]lidarr.AlbumState, error)
-	Queue(ctx context.Context) (map[int]lidarr.Download, error)
-	Tracks(ctx context.Context, albumID int) ([]lidarr.LibraryTrack, error)
-	AddAlbum(ctx context.Context, a lidarr.NewAlbum) error
-	MetadataProfileByName(ctx context.Context, name string) (int, error)
-	MonitorAlbum(ctx context.Context, albumID int) error
-	ChooseRelease(ctx context.Context, albumID int) error
-	SearchAlbum(ctx context.Context, albumID int) error
+	LibraryCheck(ctx context.Context, albums, tracks []soulsync.Named) (albumsIn, tracksIn []bool, err error)
 }
 
 // Catalog combines the sources.
 type Catalog struct {
-	search   Searcher
-	meta     Metadata
-	lib      Library
-	photos   Photos                          // nil: artists have no pictures
-	requests atomic.Pointer[RequestSettings] // nil: requesting is off; replaced when the settings change
+	search Searcher
+	meta   Metadata
+	lib    Library // nil: nothing is known about the library
+	photos Photos  // nil: artists have no pictures
 }
 
-// RequestSettings is where requested albums go in Lidarr. Giving them to the
-// catalog is what turns requesting on.
-type RequestSettings struct {
-	RootFolder       string
-	QualityProfileID int
-	// MetadataProfile is the name of the metadata profile new artists get. It is a
-	// name, not an ID, and is looked up in Lidarr when an album is added.
-	MetadataProfile string
-}
-
-// SetRequests switches requesting on with the given settings, or off with nil.
-// It is safe to call while requests are being served: the settings page uses it
-// to apply a change without a restart.
-func (c *Catalog) SetRequests(s *RequestSettings) {
-	if s == nil {
-		c.requests.Store(nil)
-		return
-	}
-	cp := *s
-	c.requests.Store(&cp)
-}
-
-// EnableRequests switches requesting on.
-func (c *Catalog) EnableRequests(s RequestSettings) { c.SetRequests(&s) }
-
-// New returns a Catalog.
+// New returns a Catalog. lib may be nil.
 func New(search Searcher, meta Metadata, lib Library) *Catalog {
 	return &Catalog{search: search, meta: meta, lib: lib}
 }
 
-// SearchResult is what a search returns. LibraryOK is false when Lidarr could
-// not be asked, in which case no album carries a status. HasMore says another
-// page can be fetched with the next offset.
+// SearchResult is what a search returns. LibraryOK is false when the library
+// could not be asked, in which case no album carries a status. HasMore says
+// another page can be fetched with the next offset.
 type SearchResult struct {
 	Albums    []Album
 	LibraryOK bool
 	HasMore   bool
 }
 
-// Search finds one page of albums on MusicBrainz, starting at offset, and
-// annotates them with their state in the Lidarr library.
+// Search finds one page of albums on MusicBrainz, starting at offset, and marks
+// the ones already in the library.
 func (c *Catalog) Search(ctx context.Context, term string, offset int) (SearchResult, error) {
 	if offset < 0 || offset > MaxOffset {
 		return SearchResult{}, ErrInvalidOffset
@@ -180,84 +139,20 @@ func (c *Catalog) Search(ctx context.Context, term string, offset int) (SearchRe
 		})
 	}
 	next := offset + len(page.Hits)
+	// What is in the library is not asked here: a name match on the album alone
+	// cannot tell a whole album from a few of its tracks, and asking track by
+	// track for a page takes a moment. The page asks Owned once the results show.
 	return SearchResult{
 		Albums:    albums,
-		LibraryOK: c.annotate(ctx, albums),
+		LibraryOK: c.lib != nil,
 		HasMore:   len(page.Hits) > 0 && next < page.Total && next <= MaxOffset,
 	}, nil
 }
 
-// annotate sets each album's Status from Lidarr and reports whether Lidarr
-// could be asked. On any Lidarr failure no status is set at all, so a card
-// never shows a half-true chip.
-func (c *Catalog) annotate(ctx context.Context, albums []Album) bool {
-	states := make([]*lidarr.AlbumState, len(albums))
-	errs := make([]error, len(albums))
-	sem := make(chan struct{}, maxLookups)
-	var wg sync.WaitGroup
-	for i := range albums {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(i int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			states[i], errs[i] = c.lib.AlbumByForeignID(ctx, albums[i].ID)
-		}(i)
-	}
-	wg.Wait()
-
-	owned := false
-	for i := range albums {
-		if errs[i] != nil {
-			return false
-		}
-		owned = owned || states[i] != nil
-	}
-	var queued map[int]bool
-	if owned {
-		var err error
-		if queued, err = c.lib.QueuedAlbumIDs(ctx); err != nil {
-			return false
-		}
-	}
-	for i, st := range states {
-		if st != nil {
-			albums[i].Status = DeriveStatus(*st, queued[st.ID])
-		}
-	}
-	return true
-}
-
-// DeriveStatus maps an album already in Lidarr to its chip; StatusNone is only
-// for albums Lidarr does not have. "Not found" means
-// Lidarr has searched for a monitored album and grabbed nothing — it is
-// inferred from lastSearchTime, since Lidarr has no explicit "search failed"
-// state.
-func DeriveStatus(st lidarr.AlbumState, queued bool) Status {
-	switch {
-	case complete(st):
-		return StatusAvailable
-	case queued:
-		return StatusProcessing
-	case st.Monitored && searched(st.LastSearchTime):
-		return StatusNotFound
-	case st.Monitored:
-		return StatusRequested
-	default:
-		return StatusInLidarr
-	}
-}
-
-// searched reports whether Lidarr has ever searched for the album. Lidarr
-// serializes "never" as null or the zero time, depending on the version.
-func searched(lastSearch string) bool {
-	t, err := time.Parse(time.RFC3339, lastSearch)
-	return err == nil && t.Year() >= 2000
-}
-
 // Detail is the album detail view. Title, Artist and the other descriptive
 // fields are only set when MetadataOK; otherwise the frontend keeps what it
-// already has from the search result. Status and Library need LibraryOK.
+// already has from the search result. Status, Library and the tracks' HasFile
+// need LibraryOK.
 type Detail struct {
 	Album
 	Released       string       `json:"released,omitempty"`
@@ -269,7 +164,7 @@ type Detail struct {
 	Library        *LibraryInfo `json:"library,omitempty"`
 	LibraryOK      bool         `json:"libraryOk"`
 	MetadataOK     bool         `json:"metadataOk"`
-	CanRequest     bool         `json:"canRequest"` // requesting is on, Lidarr does not have the album yet, and it can be added
+	CanRequest     bool         `json:"canRequest"` // set by whoever knows whether requesting is on
 	Tracks         TrackList    `json:"trackList"`
 }
 
@@ -279,15 +174,14 @@ type Rating struct {
 	Votes int     `json:"votes"`
 }
 
-// LibraryInfo describes an album that is in the Lidarr library.
+// LibraryInfo is how much of the album's track list is in the library.
 type LibraryInfo struct {
-	TracksHave  int   `json:"tracksHave"`
-	TracksTotal int   `json:"tracksTotal"`
-	SizeOnDisk  int64 `json:"sizeOnDisk"`
+	TracksHave  int `json:"tracksHave"`
+	TracksTotal int `json:"tracksTotal"`
 }
 
-// Track is one track in an album's track list. HasFile is only set for
-// library albums.
+// Track is one track in an album's track list. HasFile is only set when the
+// library could be asked.
 type Track struct {
 	Disc       int    `json:"disc"`
 	Number     string `json:"number"`
@@ -307,7 +201,6 @@ type TrackSource string
 
 const (
 	SourceNone    TrackSource = ""        // no track list could be found
-	SourceLibrary TrackSource = "library" // the release Lidarr holds, with which tracks have files
 	SourceEdition TrackSource = "edition" // a representative edition of the album
 )
 
@@ -329,9 +222,9 @@ type TrackList struct {
 	Tracks  []Track      `json:"tracks"`
 }
 
-// Detail returns one album's details, library state and track list. Failing
-// sources are reported through MetadataOK and LibraryOK, not as an error; the
-// only error is an invalid ID.
+// Detail returns one album's details, track list and what of it is in the
+// library. Failing sources are reported through MetadataOK and LibraryOK, not as
+// an error; the only error is an invalid ID.
 func (c *Catalog) Detail(ctx context.Context, id string) (Detail, error) {
 	if !musicbrainz.ValidID(id) {
 		return Detail{}, ErrInvalidID
@@ -344,205 +237,170 @@ func (c *Catalog) Detail(ctx context.Context, id string) (Detail, error) {
 	}
 
 	meta, merr := c.meta.Album(ctx, id)
-	if merr == nil {
-		d.MetadataOK = true
-		d.Title, d.Artist, d.ArtistID, d.Type, d.SecondaryTypes = meta.Title, meta.Artist, meta.ArtistID, meta.Type, meta.SecondaryTypes
-		d.Year = year(meta.ReleaseDate)
-		d.Released, d.Disambiguation, d.Overview = meta.ReleaseDate, meta.Disambiguation, meta.Overview
-		if meta.Genres != nil {
-			d.Genres = meta.Genres
-		}
-		if meta.RatingVotes > 0 {
-			d.Rating = &Rating{Value: meta.RatingValue, Votes: meta.RatingVotes}
-		}
+	if merr != nil {
+		return d, nil
 	}
-
-	var albumID int
-	st, lerr := c.lib.AlbumByForeignID(ctx, id)
-	if lerr == nil {
-		d.LibraryOK = true
-		if st != nil {
-			albumID = st.ID
-			queued, qerr := c.lib.QueuedAlbumIDs(ctx)
-			if qerr != nil {
-				d.LibraryOK = false
-			} else {
-				d.Status = DeriveStatus(*st, queued[st.ID])
-				d.Library = &LibraryInfo{TracksHave: st.Statistics.TrackFileCount, TracksTotal: st.Statistics.TotalTrackCount, SizeOnDisk: st.Statistics.SizeOnDisk}
-			}
-		}
+	d.MetadataOK = true
+	d.Title, d.Artist, d.ArtistID, d.Type, d.SecondaryTypes = meta.Title, meta.Artist, meta.ArtistID, meta.Type, meta.SecondaryTypes
+	d.Year = year(meta.ReleaseDate)
+	d.Released, d.Disambiguation, d.Overview = meta.ReleaseDate, meta.Disambiguation, meta.Overview
+	if meta.Genres != nil {
+		d.Genres = meta.Genres
 	}
-
-	d.CanRequest = c.requests.Load() != nil && d.LibraryOK && ((st == nil && d.MetadataOK) || (st != nil && wanted(*st)))
-
-	if albumID != 0 {
-		if lt, err := c.lib.Tracks(ctx, albumID); err == nil && len(lt) > 0 {
-			d.Tracks = libraryTrackList(lt)
-			return d, nil
-		}
+	if meta.RatingVotes > 0 {
+		d.Rating = &Rating{Value: meta.RatingValue, Votes: meta.RatingVotes}
 	}
-	if merr == nil {
-		d.Tracks = editionTrackList(meta.Editions, meta.Artist)
-	}
+	d.Tracks = editionTrackList(meta.Editions, meta.Artist)
+	c.markOwned(ctx, &d)
 	return d, nil
 }
 
-// RequestsEnabled reports whether requesting is switched on (the root folder
-// and both profiles are set and valid).
-func (c *Catalog) RequestsEnabled() bool { return c.requests.Load() != nil }
+// markOwned asks the library about the album and each of its tracks at once. A
+// track is asked about under its own artist, which on a compilation is not the
+// album's.
+func (c *Catalog) markOwned(ctx context.Context, d *Detail) {
+	if c.lib == nil {
+		return
+	}
+	tracks := make([]soulsync.Named, len(d.Tracks.Tracks))
+	for i, t := range d.Tracks.Tracks {
+		artist := t.Artist
+		if artist == "" {
+			artist = d.Artist
+		}
+		tracks[i] = soulsync.Named{Name: t.Title, Artist: artist}
+	}
+	albumIn, tracksIn, err := c.lib.LibraryCheck(ctx, []soulsync.Named{{Name: d.Title, Artist: d.Artist}}, tracks)
+	if err != nil {
+		return
+	}
+	d.LibraryOK = true
+	have := 0
+	for i := range d.Tracks.Tracks {
+		has := tracksIn[i]
+		d.Tracks.Tracks[i].HasFile = &has
+		if has {
+			have++
+		}
+	}
+	if len(tracks) > 0 {
+		d.Library = &LibraryInfo{TracksHave: have, TracksTotal: len(tracks)}
+	}
+	// Complete only when every track is in the library: a match on the album's
+	// name alone can be a few of its tracks, and then the rest can still be asked
+	// for. Without a track list the album's own answer is all there is.
+	if (len(tracks) > 0 && have == len(tracks)) || (len(tracks) == 0 && albumIn[0]) {
+		d.Status = StatusAvailable
+	}
+}
 
-// RequestResult says what a request did.
+// Ownership is how much of an album's track list is in the library. Total is 0
+// when there is no track list; Complete then is the library's answer for the
+// album as a whole.
+type Ownership struct {
+	Have     int  `json:"have"`
+	Total    int  `json:"total"`
+	Complete bool `json:"complete"`
+}
+
+const (
+	// MaxOwned is the most albums one ownership question may name: a few pages
+	// of results. More are left out, not guessed.
+	MaxOwned   = 60
+	ownedLooks = 8 // concurrent metadata lookups
+)
+
+// Owned says how much of each album is in the library, for the chips on search
+// results and an artist's page: the albums' track lists from the metadata service
+// (cached, in parallel), then every track of all of them in one question to the
+// library. An album whose details cannot be read is left out; a library that
+// cannot be asked is an empty answer and false.
+func (c *Catalog) Owned(ctx context.Context, ids []string) (map[string]Ownership, bool) {
+	out := map[string]Ownership{}
+	if c.lib == nil {
+		return out, false
+	}
+	var valid []string
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if musicbrainz.ValidID(id) && !seen[id] && len(valid) < MaxOwned {
+			seen[id] = true
+			valid = append(valid, id)
+		}
+	}
+	if len(valid) == 0 {
+		return out, true
+	}
+
+	metas := make([]*lidarrmeta.Album, len(valid))
+	sem := make(chan struct{}, ownedLooks)
+	var wg sync.WaitGroup
+	for i, id := range valid {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if m, err := c.meta.Album(ctx, id); err == nil {
+				metas[i] = &m
+			}
+		}()
+	}
+	wg.Wait()
+
+	// One question for everything: each album by name, and every track of it.
+	var albums, tracks []soulsync.Named
+	type span struct{ album, from, to int }
+	spans := make([]span, len(valid))
+	for i, m := range metas {
+		if m == nil {
+			spans[i] = span{album: -1}
+			continue
+		}
+		albums = append(albums, soulsync.Named{Name: m.Title, Artist: m.Artist})
+		from := len(tracks)
+		for _, t := range editionTrackList(m.Editions, m.Artist).Tracks {
+			artist := t.Artist
+			if artist == "" {
+				artist = m.Artist
+			}
+			tracks = append(tracks, soulsync.Named{Name: t.Title, Artist: artist})
+		}
+		spans[i] = span{album: len(albums) - 1, from: from, to: len(tracks)}
+	}
+	if len(albums) == 0 {
+		return out, true
+	}
+	albumIn, tracksIn, err := c.lib.LibraryCheck(ctx, albums, tracks)
+	if err != nil {
+		return map[string]Ownership{}, false
+	}
+	for i, s := range spans {
+		if s.album < 0 {
+			continue
+		}
+		o := Ownership{Total: s.to - s.from}
+		for _, in := range tracksIn[s.from:s.to] {
+			if in {
+				o.Have++
+			}
+		}
+		o.Complete = (o.Total > 0 && o.Have == o.Total) || (o.Total == 0 && albumIn[s.album])
+		out[valid[i]] = o
+	}
+	return out, true
+}
+
+// RequestResult says what approving a request did.
 type RequestResult string
 
 const (
-	RequestAdded RequestResult = "added" // the album was added to Lidarr, monitored, and a search was started
-	// RequestAddedUnsearched means the album was added and is monitored, but the
-	// search could not be started. Lidarr will not search for it by itself.
+	// RequestAdded: it is in SoulSync and SoulSync was told to start on it.
+	RequestAdded RequestResult = "added"
+	// RequestAddedUnsearched: it is in SoulSync, but SoulSync was busy, so it
+	// starts with SoulSync's next run.
 	RequestAddedUnsearched RequestResult = "added_unsearched"
-	RequestExists          RequestResult = "exists" // Lidarr already had the album; nothing changed
 )
-
-// Wanted reports whether requesting the album would change anything in Lidarr:
-// Lidarr does not have it, or has it but is not looking for it and it is not
-// complete. It is how a request learns "already requested" without recording one.
-// Lidarr being unable to answer is ErrUnavailable.
-func (c *Catalog) Wanted(ctx context.Context, id string) (bool, error) {
-	if !musicbrainz.ValidID(id) {
-		return false, ErrInvalidID
-	}
-	st, err := c.lib.AlbumByForeignID(ctx, id)
-	if err != nil {
-		return false, fmt.Errorf("%w: asking Lidarr: %v", ErrUnavailable, err)
-	}
-	return st == nil || wanted(*st), nil
-}
-
-// Available reports whether Lidarr has every track of the album on disk. Lidarr
-// being unable to answer is ErrUnavailable; an album it does not have is simply
-// not available.
-func (c *Catalog) Available(ctx context.Context, id string) (bool, error) {
-	if !musicbrainz.ValidID(id) {
-		return false, ErrInvalidID
-	}
-	st, err := c.lib.AlbumByForeignID(ctx, id)
-	if err != nil {
-		return false, fmt.Errorf("%w: asking Lidarr: %v", ErrUnavailable, err)
-	}
-	return st != nil && complete(*st), nil
-}
-
-// Request adds an album to Lidarr, monitored, with its artist if need be
-// (unmonitored), and starts a search for it, so Lidarr looks for and downloads
-// it. Two calls, not one flag: Lidarr only searches on add when it also adds the
-// artist. It is idempotent: an album Lidarr already has is reported as such, not
-// added or searched again, and Lidarr is never written to when it cannot first
-// be asked what it has.
-//
-// The artist's ID is the one MusicBrainz gave with the album. Lidarr only insists
-// that one is present: it works out the real artist from the album (checked: a
-// different artist's ID, or a made-up one, still files the album under its own
-// artist). So nothing here asks the metadata service; an album Lidarr's own
-// metadata does not know is refused by Lidarr, and reported as ErrNotInMetadata.
-func (c *Catalog) Request(ctx context.Context, id, artistID string) (RequestResult, error) {
-	if !musicbrainz.ValidID(id) || !musicbrainz.ValidID(artistID) {
-		return "", ErrInvalidID
-	}
-	req := c.requests.Load()
-	if req == nil {
-		return "", ErrRequestsDisabled
-	}
-
-	st, err := c.lib.AlbumByForeignID(ctx, id)
-	if err != nil {
-		return "", fmt.Errorf("%w: asking Lidarr: %v", ErrUnavailable, err)
-	}
-	if st != nil {
-		// In Lidarr but not wanted: added earlier without monitoring, or imported
-		// with its artist. Requesting it is what makes Lidarr look for it.
-		if wanted(*st) {
-			return c.monitorAndSearch(ctx, st), nil
-		}
-		return RequestExists, nil
-	}
-
-	profile, err := c.lib.MetadataProfileByName(ctx, req.MetadataProfile)
-	switch {
-	case errors.Is(err, lidarr.ErrBadSettings):
-		return "", err // nothing has been written
-	case err != nil:
-		return "", fmt.Errorf("%w: looking up the metadata profile: %v", ErrUnavailable, err)
-	}
-
-	err = c.lib.AddAlbum(ctx, lidarr.NewAlbum{
-		AlbumID: id, ArtistID: artistID,
-		RootFolder: req.RootFolder, QualityProfileID: req.QualityProfileID, MetadataProfileID: profile,
-	})
-	switch {
-	case err == nil:
-		return c.startSearch(ctx, id), nil
-	case errors.Is(err, lidarr.ErrAlreadyAdded):
-		return RequestExists, nil
-	case errors.Is(err, lidarr.ErrAlbumNotFound):
-		return "", ErrNotInMetadata
-	case errors.Is(err, lidarr.ErrUnavailable):
-		return "", fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	return "", err
-}
-
-// startSearch finishes a request for an album that was just added: make sure it
-// is monitored, then search for it. Its Lidarr ID is only known by asking again.
-// Lidarr can leave a new artist's album unmonitored however the add asked, and
-// an unmonitored album is not wanted, so it is checked, not assumed. The album
-// is in Lidarr either way, so a failure here is reported as a result, not an
-// error: the caller must not tell the user the request failed, and must not
-// retry the add.
-func (c *Catalog) startSearch(ctx context.Context, id string) RequestResult {
-	st, err := c.lib.AlbumByForeignID(ctx, id)
-	if err != nil || st == nil {
-		return RequestAddedUnsearched
-	}
-	return c.monitorAndSearch(ctx, st)
-}
-
-// wanted reports whether a request would change anything for an album Lidarr
-// already has: it is not monitored and not already complete on disk. An album
-// that is monitored is already being looked for, and one that is complete has
-// nothing to look for.
-func wanted(st lidarr.AlbumState) bool { return !st.Monitored && !complete(st) }
-
-// complete reports whether every track of the album has a file.
-func complete(st lidarr.AlbumState) bool {
-	return st.Statistics.TrackFileCount > 0 && st.Statistics.PercentOfTracks >= 100
-}
-
-// monitorAndSearch makes Lidarr want an album that is in Lidarr, and look for it.
-func (c *Catalog) monitorAndSearch(ctx context.Context, st *lidarr.AlbumState) RequestResult {
-	if !st.Monitored {
-		if err := c.lib.MonitorAlbum(ctx, st.ID); err != nil {
-			return RequestAddedUnsearched
-		}
-	}
-	if st.Statistics.TrackFileCount == 0 {
-		// Best effort: Lidarr's own pick (the biggest edition) can make every
-		// ordinary download fail to import, but searching with it is still
-		// better than not searching. Never changed under files already imported.
-		_ = c.lib.ChooseRelease(ctx, st.ID)
-	}
-	if err := c.lib.SearchAlbum(ctx, st.ID); err != nil {
-		return RequestAddedUnsearched
-	}
-	return RequestAdded
-}
-
-func libraryTrackList(lt []lidarr.LibraryTrack) TrackList {
-	tracks := make([]Track, 0, len(lt))
-	for _, t := range lt {
-		has := t.HasFile
-		tracks = append(tracks, Track{Disc: t.Medium, Number: t.Number, Title: t.Title, DurationMs: t.DurationMs, HasFile: &has, Recording: t.Recording})
-	}
-	return TrackList{Source: SourceLibrary, Tracks: tracks}
-}
 
 func editionTrackList(eds []lidarrmeta.Edition, albumArtist string) TrackList {
 	pick, ok := lidarrmeta.PickEdition(eds)
@@ -588,73 +446,6 @@ func year(date string) int {
 	return n
 }
 
-// Progress is where an album stands in Lidarr, for the requests list: the same
-// chip the search shows, plus which stage the download is at when there is one.
-type Progress struct {
-	Status Status       `json:"status"`
-	Stage  lidarr.Stage `json:"stage,omitempty"`
-}
-
-const (
-	progressMax  = 50 // albums asked about at once; the rest simply have no progress
-	progressPara = 8
-)
-
-// Progress says where each of the albums stands. Albums Lidarr cannot be asked
-// about are left out, never guessed. Lidarr being down is an empty answer.
-func (c *Catalog) Progress(ctx context.Context, ids []string) map[string]Progress {
-	out := map[string]Progress{}
-	if len(ids) > progressMax {
-		ids = ids[:progressMax]
-	}
-	states := make([]*lidarr.AlbumState, len(ids))
-	ok := make([]bool, len(ids))
-	sem := make(chan struct{}, progressPara)
-	var wg sync.WaitGroup
-	for i, id := range ids {
-		if !musicbrainz.ValidID(id) {
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			st, err := c.lib.AlbumByForeignID(ctx, id)
-			states[i], ok[i] = st, err == nil
-		}()
-	}
-	wg.Wait()
-	var queue map[int]lidarr.Download
-	var qerr error
-	for _, st := range states {
-		if st != nil && !complete(*st) {
-			queue, qerr = c.lib.Queue(ctx)
-			break
-		}
-	}
-	for i, id := range ids {
-		st := states[i]
-		if !ok[i] || st == nil {
-			continue
-		}
-		if complete(*st) {
-			out[id] = Progress{Status: StatusAvailable}
-			continue
-		}
-		if qerr != nil {
-			continue
-		}
-		d, queued := queue[st.ID]
-		p := Progress{Status: DeriveStatus(*st, queued)}
-		if queued {
-			p.Stage = d.Stage
-		}
-		out[id] = p
-	}
-	return out
-}
-
 // ArtistHit is one artist in the results of a search.
 type ArtistHit struct {
 	ID             string `json:"id"`
@@ -686,7 +477,7 @@ func (c *Catalog) SearchArtists(ctx context.Context, term string) ([]ArtistHit, 
 	return out, nil
 }
 
-// ArtistPage is an artist and their release groups, each with its state in Lidarr.
+// ArtistPage is an artist and their release groups, the ones in the library marked.
 type ArtistPage struct {
 	ID             string  `json:"id"`
 	Name           string  `json:"name"`
@@ -711,9 +502,9 @@ func groupOf(primary string, secondary []string) string {
 	return "more"
 }
 
-// Artist returns an artist's release groups, newest first, annotated with what
-// Lidarr has. A Lidarr that cannot be asked leaves the albums without a status
-// (LibraryOK false), as in a search.
+// Artist returns an artist's release groups, newest first, the ones in the
+// library marked. A library that cannot be asked leaves the albums without a
+// status (LibraryOK false), as in a search.
 func (c *Catalog) Artist(ctx context.Context, id string) (ArtistPage, error) {
 	if !musicbrainz.ValidID(id) {
 		return ArtistPage{}, ErrInvalidID
@@ -746,26 +537,7 @@ func (c *Catalog) Artist(ctx context.Context, id string) (ArtistPage, error) {
 		}
 		return page.Albums[i].Title < page.Albums[j].Title
 	})
-
-	states, err := c.lib.ArtistAlbumStates(ctx, id)
-	if err != nil {
-		return page, nil
-	}
-	var queued map[int]bool
-	for _, st := range states {
-		if !complete(st) {
-			if queued, err = c.lib.QueuedAlbumIDs(ctx); err != nil {
-				return page, nil
-			}
-			break
-		}
-	}
-	page.LibraryOK = true
-	for i := range page.Albums {
-		if st, ok := states[page.Albums[i].ID]; ok {
-			page.Albums[i].Status = DeriveStatus(st, queued[st.ID])
-		}
-	}
+	page.LibraryOK = c.lib != nil // what is owned is asked by the page (Owned), as for a search
 	return page, nil
 }
 

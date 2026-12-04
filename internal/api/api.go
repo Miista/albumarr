@@ -23,7 +23,6 @@ import (
 	"github.com/Miista/albumarr/internal/coverart"
 	"github.com/Miista/albumarr/internal/httplog"
 	"github.com/Miista/albumarr/internal/issues"
-	"github.com/Miista/albumarr/internal/lidarr"
 	"github.com/Miista/albumarr/internal/notify"
 	"github.com/Miista/albumarr/internal/requests"
 	"github.com/Miista/albumarr/internal/settings"
@@ -40,6 +39,7 @@ const (
 type Catalog interface {
 	Search(ctx context.Context, term string, offset int) (catalog.SearchResult, error)
 	Detail(ctx context.Context, id string) (catalog.Detail, error)
+	Owned(ctx context.Context, ids []string) (map[string]catalog.Ownership, bool)
 }
 
 // Requests is the approval flow: asking, deciding, listing, and what is waiting.
@@ -56,13 +56,6 @@ type Requests interface {
 // CoverFetcher fetches an album's front cover at 250 or 500 pixels.
 type CoverFetcher interface {
 	Front(ctx context.Context, id string, size int) (data []byte, contentType string, err error)
-}
-
-// Settings is the part of the settings service the handlers use.
-type Settings interface {
-	View() settings.View
-	Patch(ctx context.Context, p settings.Patch) (settings.PatchResult, error)
-	Test(ctx context.Context, url, key string) (settings.TestResult, error)
 }
 
 // Authenticator says who a request is from and what they may do.
@@ -121,23 +114,16 @@ type Playlists interface {
 	SubmitTracks(ctx context.Context, p auth.Principal, albumID string, recordings []string) (requests.Outcome, error)
 }
 
-// Progress says where albums stand in Lidarr, to show on the requests lists.
-type Progress interface {
-	Progress(ctx context.Context, ids []string) map[string]catalog.Progress
-}
-
 // Server holds the handlers' dependencies.
 type Server struct {
 	catalog  Catalog
 	covers   CoverFetcher
-	settings Settings
 	auth     Authenticator
 	users    Users
 	requests Requests
 	issues   Issues
 	notifyA  NotifyAdmin
 	notifyU  NotifyUser
-	progress Progress
 	artists  Artists
 	lists    Playlists
 	log      zerolog.Logger
@@ -157,13 +143,6 @@ func (s *Server) Artists(a Artists) *Server {
 	return s
 }
 
-// Progress lets the requests lists show how each approved album is doing in
-// Lidarr. Without it they simply show the request's own state.
-func (s *Server) Progress(p Progress) *Server {
-	s.progress = p
-	return s
-}
-
 // Notifications gives the server the notification settings. Without them the
 // notification routes answer 404, as if they were not there.
 func (s *Server) Notifications(a NotifyAdmin, u NotifyUser) *Server {
@@ -172,8 +151,8 @@ func (s *Server) Notifications(a NotifyAdmin, u NotifyUser) *Server {
 }
 
 // New returns a Server.
-func New(c Catalog, covers CoverFetcher, st Settings, a Authenticator, u Users, rq Requests, is Issues, log zerolog.Logger) *Server {
-	return &Server{catalog: c, covers: covers, settings: st, auth: a, users: u, requests: rq, issues: is, log: log}
+func New(c Catalog, covers CoverFetcher, a Authenticator, u Users, rq Requests, is Issues, log zerolog.Logger) *Server {
+	return &Server{catalog: c, covers: covers, auth: a, users: u, requests: rq, issues: is, log: log}
 }
 
 type principalKey struct{}
@@ -215,6 +194,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	// for an approver, an approver's or admin's goes straight to Lidarr (which
 	// spends indexer queries and starts a download). The service decides, not this
 	// route, so the rule is in one place and tested there.
+	mux.HandleFunc("GET /api/library/owned", s.guard(auth.User, s.handleOwned))
 	mux.HandleFunc("POST /api/album/{id}/request", s.guard(auth.User, s.handleRequest))
 	mux.HandleFunc("POST /api/album/{id}/tracks/request", s.guard(auth.User, s.handleTracksRequest))
 	mux.HandleFunc("GET /api/requests", s.guard(auth.User, s.handleListRequests))
@@ -229,9 +209,6 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/artist/{id}/photo", s.guard(auth.User, s.handleArtistPhoto))
 	mux.HandleFunc("DELETE /api/requests/{id}", s.guard(auth.User, s.handleDeleteRequest))
 	mux.HandleFunc("GET /api/cover/{id}", s.guard(auth.User, s.handleCover))
-	mux.HandleFunc("GET /api/settings", s.guard(auth.Admin, s.handleSettings))
-	mux.HandleFunc("POST /api/settings", s.guard(auth.Admin, s.handleSaveSettings))
-	mux.HandleFunc("POST /api/settings/test", s.guard(auth.Admin, s.handleTestSettings))
 	mux.HandleFunc("GET /api/issues", s.guard(auth.Admin, s.handleIssues))
 	mux.HandleFunc("GET /api/notifications", s.guard(auth.Admin, s.handleNotifications))
 	mux.HandleFunc("POST /api/notifications", s.guard(auth.Admin, s.handleSaveNotifications))
@@ -261,13 +238,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	me := map[string]any{"sub": p.Sub, "name": p.Name, "email": p.Email, "role": p.Role.String(), "local": p.Local}
 	if p.Role.AtLeast(auth.User) {
-		v := s.settings.View()
-		me["lidarr_configured"] = v.Configured
-		me["requests_enabled"] = v.RequestsEnabled
+		// Everything is requested from SoulSync: albums and tracks, and playlists.
+		me["requests_enabled"] = s.lists != nil && s.lists.TracksEnabled()
 		me["playlists_enabled"] = s.lists != nil && s.lists.PlaylistsEnabled()
-		if p.Role == auth.Admin && v.Values.WebURL != "" {
-			me["lidarr_web_url"] = v.Values.WebURL // only admins are shown Lidarr at all
-		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, me)
@@ -402,6 +375,25 @@ func (s *Server) markPending(albums []catalog.Album) {
 	}
 }
 
+// handleOwned says how much of each album is in the library, for the chips on
+// search results and an artist's page, which the page asks for once they show:
+// ?ids=<release group>,<release group>,… (at most catalog.MaxOwned are answered).
+// libraryOk is false when SoulSync could not be asked.
+func (s *Server) handleOwned(w http.ResponseWriter, r *http.Request) {
+	var ids []string
+	for _, id := range strings.Split(r.URL.Query().Get("ids"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) > catalog.MaxOwned {
+		ids = ids[:catalog.MaxOwned]
+	}
+	owned, ok := s.catalog.Owned(r.Context(), ids)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, map[string]any{"albums": owned, "libraryOk": ok})
+}
+
 // albumDetail is the album sheet: the catalog's detail, and for approvers the
 // request that is waiting, so they can decide from the sheet.
 type albumDetail struct {
@@ -441,6 +433,9 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		// The whole album can be asked for when its tracks can, and SoulSync does
+		// not already have it.
+		out.CanRequest = out.CanPickTracks && d.Status != catalog.StatusAvailable
 	}
 	if id := r.PathValue("id"); d.Status == "" {
 		pending, err := s.requests.Pending([]string{id})
@@ -453,7 +448,7 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if d.CanRequest {
+	if out.CanRequest {
 		if rec, ok, err := s.requests.LastApproved(r.PathValue("id")); err != nil {
 			s.log.Warn().Err(err).Msg("could not read an album's earlier approval")
 		} else if ok {
@@ -491,9 +486,8 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, p := r.PathValue("id"), who(r)
-	// What the card carried: the artist's ID and the names for the queue. Lidarr
-	// works out the real artist from the album, so none of it can file an album under
-	// the wrong artist; it is only validated for shape (see requests.Service.Submit).
+	// What the card carried. Only the album's ID is used: the album, its artist and
+	// its tracks are read again from the catalog (see requests.Service.Submit).
 	var body struct {
 		ArtistID string `json:"artistId"`
 		Title    string `json:"title"`
@@ -509,7 +503,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info().Str("by", p.Sub).Msg(fmt.Sprintf("%s requested album %s: %s", p.Username, id, out.Result))
 	// Pending is 202: accepted, not yet done. Exists changed nothing. Anything else
-	// is what Lidarr did on an approval, a 201 as before.
+	// is what SoulSync was told on an approval, a 201.
 	status := http.StatusCreated
 	switch out.Result {
 	case string(requests.ResultPending):
@@ -532,13 +526,12 @@ func writeOutcome(w http.ResponseWriter, status int, out requests.Outcome) {
 }
 
 // requestFailed answers a failed request, approval or decline. Messages are
-// fixed and say what a person can act on; Lidarr's own words (a bad root folder,
-// a missing profile) and addresses stay in the log, where they belong.
+// fixed and say what a person can act on; addresses and services' internals stay
+// in the log, where they belong. SoulSync's own errors are playlistFailed's.
 func (s *Server) requestFailed(w http.ResponseWriter, r *http.Request, err error, what string) {
 	if s.playlistFailed(w, r, err, what) {
 		return
 	}
-	var rejected *lidarr.RejectedError
 	switch {
 	case errors.Is(err, catalog.ErrInvalidID):
 		http.Error(w, "invalid album or artist id", http.StatusBadRequest)
@@ -556,16 +549,7 @@ func (s *Server) requestFailed(w http.ResponseWriter, r *http.Request, err error
 		http.Error(w, "This album cannot be requested yet: its details are not available. Try again later.", http.StatusUnprocessableEntity)
 	case errors.Is(err, catalog.ErrUnavailable):
 		s.log.Warn().Err(err).Msg(what + " failed: a service is unavailable")
-		http.Error(w, "The library service is unavailable, try again later", http.StatusServiceUnavailable)
-	case errors.Is(err, lidarr.ErrBadSettings):
-		// Lidarr lacks something albumarr needs (the "None" metadata profile). The
-		// details are on the Issues page, for an admin; a visitor is only told it is
-		// not their doing.
-		s.log.Error().Msg(fmt.Sprintf("%s: %s", what, err))
-		http.Error(w, "Requests are not fully set up, so nothing was added. An admin can see what under Issues.", http.StatusBadGateway)
-	case errors.As(err, &rejected):
-		s.log.Error().Msg(fmt.Sprintf("%s: %s", what, rejected))
-		http.Error(w, "The request was rejected. An admin should check the settings.", http.StatusBadGateway)
+		http.Error(w, "The album details are unavailable, try again later", http.StatusServiceUnavailable)
 	default:
 		if r.Context().Err() == nil {
 			s.log.Error().Err(err).Msg(what + " failed")
@@ -590,20 +574,8 @@ func (s *Server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 		s.requestFailed(w, r, err, "listing requests")
 		return
 	}
-	progress := map[string]catalog.Progress{}
-	if s.progress != nil {
-		var ids []string
-		for _, rec := range list {
-			if rec.State == requests.Approved && rec.Kind != requests.KindPlaylist {
-				ids = append(ids, rec.AlbumID)
-			}
-		}
-		if len(ids) > 0 {
-			progress = s.progress.Progress(r.Context(), ids)
-		}
-	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"scope": scope, "requests": list, "progress": progress})
+	writeJSON(w, map[string]any{"scope": scope, "requests": list})
 }
 
 // requestID reads the numeric ID in the path; a record's ID is a positive integer.
@@ -705,63 +677,6 @@ func (s *Server) settingsFailure(w http.ResponseWriter, r *http.Request, err err
 		}
 		http.Error(w, "Could not save the settings", http.StatusInternalServerError)
 	}
-}
-
-func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, s.settings.View())
-}
-
-type settingsBody struct {
-	Lidarr struct {
-		URL              *string `json:"url"`
-		APIKey           *string `json:"api_key"`
-		RootFolder       *string `json:"root_folder"`
-		QualityProfileID *int    `json:"quality_profile_id"`
-		WebURL           *string `json:"web_url"`
-	} `json:"lidarr"`
-}
-
-func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
-	if !writeGuard(w, r) {
-		return
-	}
-	var body settingsBody
-	if !decodeBody(w, r, &body) {
-		return
-	}
-	l := body.Lidarr
-	s.log.Info().Str("by", who(r).Sub).Msg(who(r).Name + " is changing the settings")
-	res, err := s.settings.Patch(r.Context(), settings.Patch{
-		URL: l.URL, APIKey: l.APIKey, RootFolder: l.RootFolder,
-		QualityProfileID: l.QualityProfileID, WebURL: l.WebURL,
-	})
-	if err != nil {
-		s.settingsFailure(w, r, err)
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"settings": res.View, "warning": res.Warning})
-}
-
-func (s *Server) handleTestSettings(w http.ResponseWriter, r *http.Request) {
-	if !writeGuard(w, r) {
-		return
-	}
-	var body struct {
-		URL    string `json:"url"`
-		APIKey string `json:"api_key"`
-	}
-	if !decodeBody(w, r, &body) {
-		return
-	}
-	res, err := s.settings.Test(r.Context(), body.URL, body.APIKey)
-	if err != nil {
-		s.settingsFailure(w, r, err)
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, res)
 }
 
 // handleIssues lists what is wrong. ?fresh=1 runs the checks again now, which is
