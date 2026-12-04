@@ -83,7 +83,7 @@ type Record struct {
 	DecidedAt     *time.Time `json:"decidedAt,omitempty"`
 	AutoApproved  bool       `json:"autoApproved,omitempty"` // the requester could approve it, and did
 	DeclineReason string     `json:"declineReason,omitempty"`
-	LidarrResult  string     `json:"lidarrResult,omitempty"` // what Lidarr did when it was approved
+	Result        string     `json:"result,omitempty"` // what SoulSync was told when it was approved: added, or added_unsearched
 	CreatedAt     time.Time  `json:"createdAt"`
 }
 
@@ -124,7 +124,7 @@ var (
 )
 
 const columns = `id, album_id, artist_id, title, artist, state, requester_sub, requester_name,
-	decided_by_sub, decided_by_name, decided_at, auto, decline_reason, lidarr_result, created_at,
+	decided_by_sub, decided_by_name, decided_at, auto, decline_reason, result, created_at,
 	kind, source, link, image, track_count, target, items`
 
 // Store is the requests table.
@@ -142,7 +142,7 @@ func scan(row interface{ Scan(...any) error }) (Record, error) {
 	var decidedAt, createdAt int64
 	var items string
 	if err := row.Scan(&r.ID, &r.AlbumID, &r.ArtistID, &r.Title, &r.Artist, &r.State, &r.Requester.Sub, &r.Requester.Name,
-		&decidedBySub, &decidedByName, &decidedAt, &r.AutoApproved, &r.DeclineReason, &r.LidarrResult, &createdAt,
+		&decidedBySub, &decidedByName, &decidedAt, &r.AutoApproved, &r.DeclineReason, &r.Result, &createdAt,
 		&r.Kind, &r.Source, &r.Link, &r.Image, &r.Tracks, &r.Target, &items); err != nil {
 		return Record{}, err
 	}
@@ -340,13 +340,14 @@ func (s *Store) createWish(kind Kind, key, artistID string, w soulsync.Wish, by 
 
 // Approve marks a pending request approved. It fails with ErrNotPending if it was
 // decided in the meantime, so two approvers cannot both win.
-func (s *Store) Approve(id int64, by Person, lidarrResult string, auto bool) (Record, error) {
-	return s.ApproveTo(id, by, lidarrResult, auto, "")
+func (s *Store) Approve(id int64, by Person, result string, auto bool) (Record, error) {
+	return s.ApproveTo(id, by, result, auto, "")
 }
 
-// ApproveTo is Approve that also records where it went: a playlist's ID in SoulSync.
+// ApproveTo is Approve that also records where it went in SoulSync: a playlist's
+// mirror ID, or the profile whose wishlist took the tracks.
 func (s *Store) ApproveTo(id int64, by Person, result string, auto bool, target string) (Record, error) {
-	res, err := s.db.Exec(`UPDATE requests SET state = 'approved', decided_by_sub = ?, decided_by_name = ?, decided_at = ?, auto = ?, lidarr_result = ?, target = ?
+	res, err := s.db.Exec(`UPDATE requests SET state = 'approved', decided_by_sub = ?, decided_by_name = ?, decided_at = ?, auto = ?, result = ?, target = ?
 		WHERE id = ? AND state = 'pending'`, by.Sub, clip(by.Name, maxText), s.now().Unix(), auto, result, target, id)
 	return s.decided(res, err, id)
 }

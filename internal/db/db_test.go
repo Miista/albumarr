@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,8 +39,9 @@ func TestTrackRequestsMigrationKeepsEveryRequest(t *testing.T) {
 		INSERT INTO requests (album_id, title, artist, requester_sub, requester_name, state, created_at, artist_id)
 			VALUES ('rg-1', 'OK Computer', 'Radiohead', 's', 'Sam', 'pending', 100, 'art-1');
 		INSERT INTO requests (kind, album_id, title, artist, requester_sub, requester_name, state, decided_by_sub, decided_by_name,
-			decided_at, created_at, source, link, track_count, target, available_notified)
-			VALUES ('playlist', 'playlist:deezer:9', 'Hits', 'Deezer', 's', 'Sam', 'approved', 'a', 'Ann', 300, 200, 'deezer', 'https://x', 40, '42', 1);`); err != nil {
+			decided_at, created_at, source, link, track_count, target, available_notified, lidarr_result)
+			VALUES ('playlist', 'playlist:deezer:9', 'Hits', 'Deezer', 's', 'Sam', 'approved', 'a', 'Ann', 300, 200, 'deezer', 'https://x', 40, '42', 1, 'added_unsearched');
+		UPDATE lidarr SET url = 'http://lidarr:8686', api_key = 'secret' WHERE id = 1;`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -49,15 +51,27 @@ func TestTrackRequestsMigrationKeepsEveryRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	var title, artistID, target, items string
-	var notified, tracks int
+	var title, artistID, target, items, result string
+	var tracks int
 	if err := d.QueryRow(`SELECT title, artist_id, items FROM requests WHERE album_id = 'rg-1' AND state = 'pending'`).Scan(&title, &artistID, &items); err != nil ||
 		title != "OK Computer" || artistID != "art-1" || items != "" {
 		t.Errorf("album request: %q %q %q, %v", title, artistID, items, err)
 	}
-	if err := d.QueryRow(`SELECT target, available_notified, track_count FROM requests WHERE kind = 'playlist'`).Scan(&target, &notified, &tracks); err != nil ||
-		target != "42" || notified != 1 || tracks != 40 {
-		t.Errorf("playlist request: %q %d %d, %v", target, notified, tracks, err)
+	// Migration 8 keeps the result under its new name.
+	if err := d.QueryRow(`SELECT target, result, track_count FROM requests WHERE kind = 'playlist'`).Scan(&target, &result, &tracks); err != nil ||
+		target != "42" || result != "added_unsearched" || tracks != 40 {
+		t.Errorf("playlist request: %q %q %d, %v", target, result, tracks, err)
+	}
+	// ...and drops what was Lidarr's, its API key with it.
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'lidarr'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the lidarr table is still there: %d, %v", n, err)
+	}
+	if _, err := d.Exec(`SELECT available_notified FROM requests`); err == nil {
+		t.Error("available_notified is still there")
+	}
+	if _, err := d.Exec(`SELECT lidarr_result FROM requests`); err == nil {
+		t.Error("lidarr_result is still there under its old name")
 	}
 	if _, err := d.Exec(`INSERT INTO requests (kind, album_id, title, artist, requester_sub, requester_name, state, created_at, items)
 		VALUES ('tracks', 'tracks:rg-1:ab', 'OK Computer', 'Radiohead', 's', 'Sam', 'pending', 400, '{}')`); err != nil {
@@ -76,7 +90,7 @@ func TestTrackRequestsMigrationKeepsEveryRequest(t *testing.T) {
 func TestOpenCreatesAnOwnerOnlyDatabaseAndMigrates(t *testing.T) {
 	d, dir := open(t)
 	if info, _ := os.Stat(filepath.Join(dir, File)); info.Mode().Perm() != 0o600 {
-		t.Errorf("database is %o, want 600: it holds an API key", info.Mode().Perm())
+		t.Errorf("database is %o, want 600: it holds the notification credentials", info.Mode().Perm())
 	}
 	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o700 {
 		t.Errorf("data dir is %o, want 700", info.Mode().Perm())
@@ -97,7 +111,7 @@ func TestOpenCreatesAnOwnerOnlyDatabaseAndMigrates(t *testing.T) {
 
 func TestSidecarFilesAreOwnerOnlyToo(t *testing.T) {
 	d, dir := open(t)
-	d.Exec(`UPDATE lidarr SET api_key = 'secret' WHERE id = 1`) // leaves a -wal behind
+	d.Exec(`UPDATE ntfy SET token = 'secret' WHERE id = 1`) // leaves a -wal behind
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if info, err := os.Stat(filepath.Join(dir, File+suffix)); err == nil && info.Mode().Perm()&0o077 != 0 {
 			t.Errorf("%s is %o: the write-ahead log holds the same secrets", suffix, info.Mode().Perm())
@@ -107,7 +121,7 @@ func TestSidecarFilesAreOwnerOnlyToo(t *testing.T) {
 
 func TestReopeningKeepsDataAndDoesNotRemigrate(t *testing.T) {
 	d, dir := open(t)
-	d.Exec(`UPDATE lidarr SET url = 'http://lidarr:8686' WHERE id = 1`)
+	d.Exec(`UPDATE ntfy SET url = 'https://ntfy.example' WHERE id = 1`)
 	d.Close()
 	again, err := Open(dir)
 	if err != nil {
@@ -115,14 +129,14 @@ func TestReopeningKeepsDataAndDoesNotRemigrate(t *testing.T) {
 	}
 	defer again.Close()
 	var url string
-	again.QueryRow(`SELECT url FROM lidarr`).Scan(&url)
-	if url != "http://lidarr:8686" {
+	again.QueryRow(`SELECT url FROM ntfy`).Scan(&url)
+	if url != "https://ntfy.example" {
 		t.Errorf("url = %q after reopening", url)
 	}
 	var n int
-	again.QueryRow(`SELECT COUNT(*) FROM lidarr`).Scan(&n)
+	again.QueryRow(`SELECT COUNT(*) FROM ntfy`).Scan(&n)
 	if n != 1 {
-		t.Errorf("%d lidarr rows after reopening: the seed row must not be inserted twice", n)
+		t.Errorf("%d ntfy rows after reopening: the seed row must not be inserted twice", n)
 	}
 }
 
@@ -150,16 +164,16 @@ func TestACorruptFileIsAnErrorAndIsKept(t *testing.T) {
 	}
 }
 
-func TestOnlyOneLidarrRowCanExist(t *testing.T) {
+func TestOnlyOneNtfyRowCanExist(t *testing.T) {
 	d, _ := open(t)
-	if _, err := d.Exec(`INSERT INTO lidarr (id) VALUES (2)`); err == nil {
+	if _, err := d.Exec(`INSERT INTO ntfy (id) VALUES (2)`); err == nil {
 		t.Error("a second connection row would make 'the' settings ambiguous")
 	}
 }
 
 func TestBackupIsAConsistentOwnerOnlyCopy(t *testing.T) {
 	d, dir := open(t)
-	d.Exec(`UPDATE lidarr SET url = 'http://lidarr:8686', api_key = 'k' WHERE id = 1`)
+	d.Exec(`UPDATE ntfy SET url = 'https://ntfy.example', token = 'k' WHERE id = 1`)
 	dest := filepath.Join(dir, "backup", "albumarr.db")
 	if err := d.Backup(context.Background(), dest); err != nil {
 		t.Fatal(err)
@@ -177,17 +191,17 @@ func TestBackupIsAConsistentOwnerOnlyCopy(t *testing.T) {
 	}
 	defer cp.Close()
 	var url, key string
-	if err := cp.QueryRow(`SELECT url, api_key FROM lidarr`).Scan(&url, &key); err != nil || url != "http://lidarr:8686" || key != "k" {
+	if err := cp.QueryRow(`SELECT url, token FROM ntfy`).Scan(&url, &key); err != nil || url != "https://ntfy.example" || key != "k" {
 		t.Errorf("backup holds %q %q: %v", url, key, err)
 	}
 	// A second run replaces the first.
-	d.Exec(`UPDATE lidarr SET url = 'http://other:1' WHERE id = 1`)
+	d.Exec(`UPDATE ntfy SET url = 'http://other:1' WHERE id = 1`)
 	if err := d.Backup(context.Background(), dest); err != nil {
 		t.Fatal(err)
 	}
 	cp2, _ := sql.Open("sqlite", "file:"+dest+"?mode=ro")
 	defer cp2.Close()
-	cp2.QueryRow(`SELECT url FROM lidarr`).Scan(&url)
+	cp2.QueryRow(`SELECT url FROM ntfy`).Scan(&url)
 	if url != "http://other:1" {
 		t.Errorf("second backup holds %q", url)
 	}
@@ -203,7 +217,7 @@ func TestBackupPathWithAQuoteIsNotAnInjection(t *testing.T) {
 		t.Errorf("a path with a quote should just work: %v", err)
 	}
 	var n int
-	d.QueryRow(`SELECT COUNT(*) FROM lidarr`).Scan(&n)
+	d.QueryRow(`SELECT COUNT(*) FROM ntfy`).Scan(&n)
 	if n != 1 {
 		t.Error("the database was changed")
 	}
@@ -217,14 +231,14 @@ func TestConcurrentReadsAndWritesDoNotFailWithLocked(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			if _, err := d.Exec(`UPDATE lidarr SET quality_profile_id = quality_profile_id + 1 WHERE id = 1`); err != nil {
+			if _, err := d.Exec(`INSERT INTO users (sub, name, first_seen, last_seen) VALUES (?, 'n', 1, 1)`, fmt.Sprint("sub-", i)); err != nil {
 				errs <- err
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			var n int
-			if err := d.QueryRow(`SELECT quality_profile_id FROM lidarr`).Scan(&n); err != nil {
+			if err := d.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
 				errs <- err
 			}
 		}()
@@ -235,8 +249,8 @@ func TestConcurrentReadsAndWritesDoNotFailWithLocked(t *testing.T) {
 		t.Error(err)
 	}
 	var n int
-	d.QueryRow(`SELECT quality_profile_id FROM lidarr`).Scan(&n)
+	d.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
 	if n != 25 {
-		t.Errorf("%d of 25 increments kept", n)
+		t.Errorf("%d of 25 writes kept", n)
 	}
 }

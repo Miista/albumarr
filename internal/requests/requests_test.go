@@ -157,7 +157,7 @@ func TestAnApproversOrAdminsRequestIsApprovedAtOnce(t *testing.T) {
 	for _, who := range []auth.Principal{anna, root} {
 		s, f, _ := rig(t)
 		o := submit(t, s, who, album1)
-		if o.Result != "added" || o.Record.State != Approved || !o.Record.AutoApproved || o.Record.DecidedBy == nil || o.Record.DecidedBy.Sub != who.Sub || o.Record.LidarrResult != "added" {
+		if o.Result != "added" || o.Record.State != Approved || !o.Record.AutoApproved || o.Record.DecidedBy == nil || o.Record.DecidedBy.Sub != who.Sub || o.Record.Result != "added" {
 			t.Errorf("%s: %+v", who.Name, o)
 		}
 		if f.calls() != 1 || f.requested[0] != album1 {
@@ -286,7 +286,7 @@ func TestApprovingSendsTheAlbumToLidarrAndRecordsWhoAndWhat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.Result != "added_unsearched" || o.Record.State != Approved || o.Record.DecidedBy.Name != "anna" || o.Record.AutoApproved || o.Record.DecidedAt == nil || o.Record.LidarrResult != "added_unsearched" {
+	if o.Result != "added_unsearched" || o.Record.State != Approved || o.Record.DecidedBy.Name != "anna" || o.Record.AutoApproved || o.Record.DecidedAt == nil || o.Record.Result != "added_unsearched" {
 		t.Errorf("%+v", o)
 	}
 	if f.calls() != 1 {

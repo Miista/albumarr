@@ -29,8 +29,8 @@ type DB struct {
 }
 
 // Open opens (creating if need be) dataDir/albumarr.db and migrates it to the
-// current schema. The directory is 0700 and the file 0600: it holds the Lidarr
-// API key. A database written by a newer albumarr is refused rather than
+// current schema. The directory is 0700 and the file 0600: it holds the
+// notification credentials. A database written by a newer albumarr is refused rather than
 // guessed at.
 func Open(dataDir string) (*DB, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -236,6 +236,13 @@ var migrations = []string{
 	CREATE UNIQUE INDEX requests_one_pending ON requests (album_id) WHERE state = 'pending';
 	CREATE INDEX requests_by_state     ON requests (state, created_at);
 	CREATE INDEX requests_by_requester ON requests (requester_sub, created_at);`,
+
+	// 8: everything is requested from SoulSync now, so what was Lidarr's goes: its
+	// settings table (which held its API key), the flag the arrival check kept, and
+	// the approval result's Lidarr-specific name.
+	`DROP TABLE lidarr;
+	ALTER TABLE requests DROP COLUMN available_notified;
+	ALTER TABLE requests RENAME COLUMN lidarr_result TO result;`,
 }
 
 func (d *DB) migrate() error {

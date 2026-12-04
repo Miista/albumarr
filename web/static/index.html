@@ -547,7 +547,7 @@
           <div class="req-who" v-if="canApprove()">{{ r.requester.name }}</div>
           <div class="req-meta">Asked {{ ago(r.createdAt) }}<span v-if="r.decidedBy"> · {{ r.state === 'declined' ? 'declined' : 'approved' }}{{ r.autoApproved ? ' automatically' : ' by ' + r.decidedBy.name }} {{ ago(r.decidedAt) }}</span></div>
           <div class="req-reason" v-if="r.state === 'declined' && r.declineReason">“{{ r.declineReason }}”</div>
-          <div class="req-reason" v-if="r.lidarrResult === 'added_unsearched'">Approved. SoulSync was busy, so it starts with its next run.</div>
+          <div class="req-reason" v-if="r.result === 'added_unsearched'">Approved. SoulSync was busy, so it starts with its next run.</div>
           <p class="error-text" v-if="rowError[r.id]" role="alert">{{ rowError[r.id] }}</p>
           <form class="decline-form" v-if="declining === r.id" @submit.prevent="decline(r)">
             <input class="input plain" v-model="declineReason" maxlength="500" placeholder="Reason (optional, shown to the requester)" aria-label="Reason for declining" autocomplete="off">

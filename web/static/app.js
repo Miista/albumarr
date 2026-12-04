@@ -1171,7 +1171,7 @@ function App() {
     // that SoulSync was busy and starts on it with its next run.
     kind(r) {
       if (r.state !== 'approved') return r.state;
-      return r.lidarrResult === 'added_unsearched' ? 'failed' : 'approved';
+      return r.result === 'added_unsearched' ? 'failed' : 'approved';
     },
 
     // shown is the list as filtered and sorted. Last modified is when it was last
