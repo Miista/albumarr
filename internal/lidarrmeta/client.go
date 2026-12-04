@@ -247,7 +247,9 @@ type Track struct {
 	Number     string
 	Position   int
 	Title      string
-	DurationMs int // 0 when unknown
+	DurationMs int    // 0 when unknown
+	Recording  string // the MusicBrainz recording ID
+	Artist     string // the track's own artist; on a compilation not the album's
 }
 
 // Album fetches one album by MusicBrainz release-group ID.
@@ -377,6 +379,8 @@ type wire struct {
 			Position     int    `json:"trackposition"`
 			DurationMs   *int   `json:"durationms"`
 			MediumNumber int    `json:"mediumnumber"`
+			RecordingID  string `json:"recordingid"`
+			ArtistID     string `json:"artistid"`
 		} `json:"tracks"`
 	} `json:"releases"`
 }
@@ -396,6 +400,10 @@ func parse(body []byte) (Album, error) {
 	}
 	// The album's artist is the one named by artistid, as Lidarr files it, not the
 	// first contributor: a guest on one track can sort before the artist.
+	names := map[string]string{}
+	for _, x := range w.Artists {
+		names[x.ID] = x.Name
+	}
 	for i, x := range w.Artists {
 		if i == 0 || x.ID == w.ArtistID {
 			a.Artist, a.ArtistID = x.Name, x.ID
@@ -423,7 +431,10 @@ func parse(body []byte) (Album, error) {
 			}
 		}
 		for _, t := range r.Tracks {
-			tr := Track{Disc: t.MediumNumber, Number: t.Number, Position: t.Position, Title: t.Name}
+			tr := Track{Disc: t.MediumNumber, Number: t.Number, Position: t.Position, Title: t.Name, Recording: t.RecordingID, Artist: a.Artist}
+			if n := names[t.ArtistID]; n != "" {
+				tr.Artist = n
+			}
 			if t.DurationMs != nil {
 				tr.DurationMs = *t.DurationMs
 			}

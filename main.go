@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -195,6 +196,7 @@ func main() {
 		}()
 	}
 	flow.SetPlaylists(soul, known)
+	flow.SetAlbums(cat) // some tracks of an album, to the requester's SoulSync wishlist
 	authn := auth.New(roles, known, logger)
 
 	// Notifications through ntfy. Sending happens in a worker, never in a request;
@@ -278,6 +280,9 @@ type arrivals struct {
 }
 
 func (a arrivals) Available(ctx context.Context, id string) (bool, error) {
+	if strings.HasPrefix(id, requests.TracksPrefix) {
+		return a.tracksArrived(ctx, id)
+	}
 	if !strings.HasPrefix(id, requests.PlaylistPrefix) {
 		return a.albums.Available(ctx, id)
 	}
@@ -290,6 +295,28 @@ func (a arrivals) Available(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	return st.Complete(), nil
+}
+
+// tracksArrived reports whether every requested track has left the requester's
+// SoulSync wishlist, which a track does once it is downloaded.
+func (a arrivals) tracksArrived(ctx context.Context, id string) (bool, error) {
+	rec, found, err := a.records.LastApproved(id)
+	if err != nil || !found || rec.Wish == nil || !a.playlists.Enabled() {
+		return false, err
+	}
+	profile, err := strconv.ParseInt(rec.Target, 10, 64)
+	if err != nil || profile <= 0 {
+		return false, nil
+	}
+	ids := make([]string, 0, len(rec.Wish.Tracks))
+	for _, t := range rec.Wish.Tracks {
+		ids = append(ids, t.Recording)
+	}
+	waiting, err := a.playlists.Wishing(ctx, profile, ids)
+	if err != nil {
+		return false, err
+	}
+	return len(waiting) == 0, nil
 }
 
 // readOnlyHint tells the operator how to stop the settings page being used by

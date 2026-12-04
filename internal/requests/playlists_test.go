@@ -17,6 +17,7 @@ type fakeSoulSync struct {
 	resolved    int
 	added       []soulsync.Playlist
 	addedFor    []int64
+	wishes      []soulsync.Wish
 	addErr      error
 	readErr     error
 	profiles    []soulsync.Profile
@@ -35,6 +36,15 @@ func (f *fakeLinks) SetSoulSyncProfile(sub string, id *int64) error {
 		f.m[sub] = *id
 	}
 	return nil
+}
+
+func (f *fakeSoulSync) AddWish(_ context.Context, profile int64, w soulsync.Wish) error {
+	if f.addErr != nil && !errors.Is(f.addErr, soulsync.ErrBusy) {
+		return f.addErr
+	}
+	f.wishes = append(f.wishes, w)
+	f.addedFor = append(f.addedFor, profile)
+	return f.addErr
 }
 
 func (f *fakeSoulSync) Profiles(context.Context) ([]soulsync.Profile, error) {

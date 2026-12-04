@@ -115,6 +115,10 @@ type Playlists interface {
 	SubmitPlaylist(ctx context.Context, p auth.Principal, source, link, id string) (requests.Outcome, error)
 	// SoulSyncProfiles lists the profiles a person can be linked to.
 	SoulSyncProfiles(ctx context.Context) ([]soulsync.Profile, error)
+	// TracksEnabled and SubmitTracks: some tracks of an album, to the
+	// requester's SoulSync wishlist.
+	TracksEnabled() bool
+	SubmitTracks(ctx context.Context, p auth.Principal, albumID string, recordings []string) (requests.Outcome, error)
 }
 
 // Progress says where albums stand in Lidarr, to show on the requests lists.
@@ -212,6 +216,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	// spends indexer queries and starts a download). The service decides, not this
 	// route, so the rule is in one place and tested there.
 	mux.HandleFunc("POST /api/album/{id}/request", s.guard(auth.User, s.handleRequest))
+	mux.HandleFunc("POST /api/album/{id}/tracks/request", s.guard(auth.User, s.handleTracksRequest))
 	mux.HandleFunc("GET /api/requests", s.guard(auth.User, s.handleListRequests))
 	// A pasted playlist link: read it (through SoulSync), then ask for it. The same
 	// approval flow as albums decides what happens next.
@@ -405,6 +410,9 @@ type albumDetail struct {
 	// EarlierApproval is set when the album can be requested although a request for
 	// it was approved before: Lidarr has since dropped it (unmonitored or removed it).
 	EarlierApproval *earlierApproval `json:"earlierApproval,omitempty"`
+	// CanPickTracks: some tracks of this album can be requested on their own
+	// (SoulSync is configured and the track list names its recordings).
+	CanPickTracks bool `json:"canPickTracks"`
 }
 
 // earlierApproval says an approval exists, and whether it was the viewer's own. It
@@ -426,6 +434,14 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := albumDetail{Detail: d}
+	if s.lists != nil && s.lists.TracksEnabled() && d.MetadataOK {
+		for _, t := range d.Tracks.Tracks {
+			if t.Recording != "" {
+				out.CanPickTracks = true
+				break
+			}
+		}
+	}
 	if id := r.PathValue("id"); d.Status == "" {
 		pending, err := s.requests.Pending([]string{id})
 		if err != nil {

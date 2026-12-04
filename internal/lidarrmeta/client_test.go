@@ -80,6 +80,34 @@ func TestAlbumParsesTheServicesShape(t *testing.T) {
 	}
 }
 
+// A compilation's tracks each carry their own artist and recording, as the real
+// service sends them (Pascal-case ArtistId and RecordingId on each track).
+func TestTracksCarryTheirRecordingAndTheirOwnArtist(t *testing.T) {
+	c, _ := newTest(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"`+rgID+`","title":"Julemusik 2025","type":"Album","secondarytypes":["Compilation"],
+		  "artistid":"89ad4ac3-39f7-470e-963a-56509c546377",
+		  "artists":[{"artistname":"Burhan G","id":"b-1"},{"artistname":"Various Artists","id":"89ad4ac3-39f7-470e-963a-56509c546377"}],
+		  "Releases":[{"Id":"r-1","Tracks":[
+		    {"TrackName":"Tinka","TrackNumber":"1","TrackPosition":1,"MediumNumber":1,"RecordingId":"rec-1","ArtistId":"b-1"},
+		    {"TrackName":"Who","TrackNumber":"2","TrackPosition":2,"MediumNumber":1,"RecordingId":"rec-2","ArtistId":"unknown"}]}]}`)
+	})
+	a, err := c.Album(context.Background(), rgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Artist != "Various Artists" {
+		t.Fatalf("album artist = %q", a.Artist)
+	}
+	tr := a.Editions[0].Tracks
+	if tr[0].Recording != "rec-1" || tr[0].Artist != "Burhan G" {
+		t.Errorf("first track = %+v", tr[0])
+	}
+	// An artist the album does not list falls back to the album's.
+	if tr[1].Recording != "rec-2" || tr[1].Artist != "Various Artists" {
+		t.Errorf("second track = %+v", tr[1])
+	}
+}
+
 func TestInvalidIDsNeverReachTheService(t *testing.T) {
 	c, calls := newTest(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, fixture) })
 	for _, id := range []string{"", "nope", "../../etc/passwd", rgID + "/../x", rgID + "?x=1", strings.ToUpper(rgID), rgID + "0", " " + rgID} {

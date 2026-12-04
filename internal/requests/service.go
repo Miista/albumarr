@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -28,7 +29,21 @@ type Playlists interface {
 	Resolve(ctx context.Context, source, link, id string) (soulsync.Playlist, error)
 	Profiles(ctx context.Context) ([]soulsync.Profile, error)
 	Add(ctx context.Context, p soulsync.Playlist, profile int64) (string, error)
+	AddWish(ctx context.Context, profile int64, w soulsync.Wish) error
 }
+
+// Albums reads an album's details and track list, so a track request is built
+// from what the catalog says, never from what a page sent.
+type Albums interface {
+	Detail(ctx context.Context, id string) (catalog.Detail, error)
+}
+
+// ErrBadTracks means a track request named no tracks, too many, or tracks the
+// album does not have.
+var ErrBadTracks = errors.New("requests: pick one or more of the album's tracks")
+
+// maxPick is the most tracks one request may name: more than any album has.
+const maxPick = 200
 
 // ProfileLinks is who is linked to which SoulSync profile (the users table).
 type ProfileLinks interface {
@@ -136,6 +151,109 @@ type Service struct {
 	observer Observer
 	pl       Playlists
 	links    ProfileLinks
+	albums   Albums
+}
+
+// SetAlbums lets people request some tracks of an album, which go to SoulSync
+// (SetPlaylists) on the requester's wishlist. Without it, or without SoulSync,
+// only whole albums can be requested.
+func (s *Service) SetAlbums(a Albums) { s.albums = a }
+
+// TracksEnabled reports whether tracks of an album can be requested.
+func (s *Service) TracksEnabled() bool { return s.albums != nil && s.PlaylistsEnabled() }
+
+// SubmitTracks is someone asking for some tracks of an album. The album is read
+// from the catalog and the tracks looked up in its track list by recording, so
+// only real tracks of a real album can be asked for, described as MusicBrainz
+// describes them. Then it is the same flow as a playlist.
+func (s *Service) SubmitTracks(ctx context.Context, p auth.Principal, albumID string, recordings []string) (Outcome, error) {
+	if !p.Role.AtLeast(auth.User) || p.Role == auth.None {
+		return Outcome{}, ErrForbidden
+	}
+	if !musicbrainz.ValidID(albumID) {
+		return Outcome{}, catalog.ErrInvalidID
+	}
+	if !s.TracksEnabled() {
+		return Outcome{}, catalog.ErrRequestsDisabled
+	}
+	if len(recordings) == 0 || len(recordings) > maxPick {
+		return Outcome{}, ErrBadTracks
+	}
+	d, err := s.albums.Detail(ctx, albumID)
+	if err != nil {
+		return Outcome{}, err
+	}
+	if !d.MetadataOK {
+		return Outcome{}, catalog.ErrNotInMetadata
+	}
+	w, err := wishFor(d, recordings)
+	if err != nil {
+		return Outcome{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, len(w.Tracks))
+	for i, t := range w.Tracks {
+		ids[i] = t.Recording
+	}
+	if rec, found, err := s.store.PendingFor(TracksKey(albumID, ids)); err != nil {
+		return Outcome{}, err
+	} else if found {
+		if p.Role.AtLeast(auth.Approver) {
+			return s.approveLocked(ctx, rec, p)
+		}
+		return Outcome{Result: string(ResultPending), Record: rec}, nil
+	}
+	rec, _, err := s.store.CreatePendingTracks(w, person(p))
+	if err != nil {
+		return Outcome{}, err
+	}
+	if p.Role.AtLeast(auth.Approver) {
+		return s.approveLocked(ctx, rec, p)
+	}
+	s.emit(EventPending, rec, rec.Requester, "")
+	return Outcome{Result: string(ResultPending), Record: rec}, nil
+}
+
+// wishFor is the album and the picked tracks, in album order, each once.
+func wishFor(d catalog.Detail, recordings []string) (soulsync.Wish, error) {
+	picked := map[string]bool{}
+	for _, r := range recordings {
+		if !musicbrainz.ValidID(r) {
+			return soulsync.Wish{}, ErrBadTracks
+		}
+		picked[r] = true
+	}
+	w := soulsync.Wish{
+		AlbumID: d.ID, Album: d.Title, AlbumArtist: d.Artist, Type: d.Type,
+		SecondaryTypes: d.SecondaryTypes, Date: d.Released, TrackTotal: len(d.Tracks.Tracks),
+	}
+	if e := d.Tracks.Edition; e != nil {
+		w.ReleaseID = e.ID
+		// The album's own date, as its tags would have it. An edition's is often
+		// only a year (stored as 1 January) or a later reissue's.
+		if w.Date == "" {
+			w.Date = e.Date
+		}
+	}
+	found := map[string]bool{}
+	for i, t := range d.Tracks.Tracks {
+		if t.Recording == "" || !picked[t.Recording] || found[t.Recording] {
+			continue
+		}
+		found[t.Recording] = true
+		n, err := strconv.Atoi(t.Number)
+		if err != nil {
+			n = i + 1
+		}
+		w.Tracks = append(w.Tracks, soulsync.WishTrack{
+			Recording: t.Recording, Title: t.Title, Artist: t.Artist, Disc: max(t.Disc, 1), Number: n, DurationMs: t.DurationMs,
+		})
+	}
+	if len(found) != len(picked) {
+		return soulsync.Wish{}, ErrBadTracks // a track this album does not have
+	}
+	return w, nil
 }
 
 // SetPlaylists lets people request playlists, which go to SoulSync, each made in
@@ -377,8 +495,11 @@ func (s *Service) Approve(ctx context.Context, by auth.Principal, id int64) (Out
 		return Outcome{}, ErrNotPending
 	}
 	enabled := s.f.RequestsEnabled()
-	if rec.Kind == KindPlaylist {
+	switch rec.Kind {
+	case KindPlaylist:
 		enabled = s.PlaylistsEnabled()
+	case KindTracks:
+		enabled = s.TracksEnabled()
 	}
 	if !enabled {
 		return Outcome{}, catalog.ErrRequestsDisabled
@@ -391,7 +512,11 @@ func (s *Service) Approve(ctx context.Context, by auth.Principal, id int64) (Out
 // could not be started is in SoulSync but waits, which is what added_unsearched
 // says for an album too.
 func (s *Service) fulfil(ctx context.Context, rec Record) (catalog.RequestResult, string, error) {
-	if rec.Kind != KindPlaylist {
+	switch rec.Kind {
+	case KindPlaylist:
+	case KindTracks:
+		return s.fulfilTracks(ctx, rec)
+	default:
 		res, err := s.f.Request(ctx, rec.AlbumID, rec.ArtistID)
 		return res, "", err
 	}
@@ -408,6 +533,26 @@ func (s *Service) fulfil(ctx context.Context, rec Record) (catalog.RequestResult
 	target, err := s.pl.Add(ctx, pl, profile)
 	switch {
 	case errors.Is(err, soulsync.ErrBusy) && target != "":
+		return catalog.RequestAddedUnsearched, target, nil
+	case err != nil:
+		return "", "", err
+	}
+	return catalog.RequestAdded, target, nil
+}
+
+// fulfilTracks puts the tracks on the requester's wishlist and starts a run. The
+// target is the profile, which is where the arrival check looks.
+func (s *Service) fulfilTracks(ctx context.Context, rec Record) (catalog.RequestResult, string, error) {
+	if rec.Wish == nil || len(rec.Wish.Tracks) == 0 {
+		return "", "", ErrBadTracks
+	}
+	profile, err := s.profileFor(ctx, rec.Requester)
+	if err != nil {
+		return "", "", err
+	}
+	target := strconv.FormatInt(profile, 10)
+	switch err := s.pl.AddWish(ctx, profile, *rec.Wish); {
+	case errors.Is(err, soulsync.ErrBusy):
 		return catalog.RequestAddedUnsearched, target, nil
 	case err != nil:
 		return "", "", err

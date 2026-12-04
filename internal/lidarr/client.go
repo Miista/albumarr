@@ -207,6 +207,7 @@ type LibraryTrack struct {
 	Title      string `json:"title"`
 	DurationMs int    `json:"duration"`
 	HasFile    bool   `json:"hasFile"`
+	Recording  string `json:"foreignRecordingId"` // the MusicBrainz recording ID
 }
 
 // ErrUnauthorized means Lidarr refused the API key.

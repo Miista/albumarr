@@ -22,6 +22,13 @@ type fake struct {
 	runs     int
 	busy     bool
 	counts   map[string]int
+
+	wished     []map[string]any // each /api/v1/wishlist body
+	wishedFor  []string         // and the X-Profile-Id it came with
+	processed  int
+	processFor string
+	refuseWish bool                // answer an add with 409, nothing written
+	wishlist   map[string][]string // profile -> spotify_track_id of each row
 }
 
 func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +86,41 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"success": true, "state": {"status": "running"}}`))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/mirrored-playlists/42":
 		b, _ := json.Marshal(map[string]any{"id": 42, "status_counts": f.counts})
+		_, _ = w.Write(b)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wishlist":
+		// api/wishlist.py: 201 created, 409 nothing written.
+		if f.refuseWish {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"success": false, "data": null, "error": {"code": "WISHLIST_CONFLICT", "message": "Track was not added to wishlist."}}`))
+			return
+		}
+		f.wished = append(f.wished, in)
+		f.wishedFor = append(f.wishedFor, r.Header.Get("X-Profile-Id"))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"success": true, "data": {"created": true}, "error": null}`))
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/wishlist/process":
+		f.processed++
+		f.processFor = r.Header.Get("X-Profile-Id")
+		if f.busy {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"success": false, "data": null, "error": {"code": "ALREADY_RUNNING", "message": "Wishlist processing is already running."}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success": true, "data": {"started": true}, "error": null}`))
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/wishlist":
+		// Two rows a page, to make the client page through.
+		rows := f.wishlist[r.Header.Get("X-Profile-Id")]
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			page = int(p[0] - '0')
+		}
+		pages := (len(rows) + 1) / 2
+		var out []map[string]any
+		for i := (page - 1) * 2; i < len(rows) && i < page*2; i++ {
+			out = append(out, map[string]any{"id": i + 1, "track_id": rows[i], "spotify_track_id": rows[i], "track_name": "x"})
+		}
+		b, _ := json.Marshal(map[string]any{"success": true, "data": map[string]any{"tracks": out},
+			"pagination": map[string]any{"page": page, "total_pages": max(pages, 1)}})
 		_, _ = w.Write(b)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/profiles":
 		// An admin's view (core/permissions.py profile_view_for): every field but
@@ -298,6 +340,119 @@ func TestAnUnreachableSoulSyncIsAnIssue(t *testing.T) {
 	}
 	if New("", "").Issues(context.Background()) != nil {
 		t.Error("no SoulSync configured is not an issue")
+	}
+}
+
+func julemusik() Wish {
+	return Wish{
+		AlbumID: "11111111-2222-4333-8444-555555555555", ReleaseID: "66666666-7777-4888-8999-000000000000",
+		Album: "Julemusik 2025", AlbumArtist: "Various Artists", Type: "Album", SecondaryTypes: []string{"Compilation"},
+		Date: "2025-10-03", TrackTotal: 50,
+		Tracks: []WishTrack{
+			{Recording: "aaaaaaaa-0000-4000-8000-000000000019", Title: "Guld Jul", Artist: "Gulddreng", Disc: 1, Number: 19, DurationMs: 232000},
+			{Recording: "aaaaaaaa-0000-4000-8000-000000000001", Title: "Tinka", Disc: 1, Number: 1},
+		},
+	}
+}
+
+func TestAddWishPutsEachTrackOnTheProfilesWishlistAsACompilationTrack(t *testing.T) {
+	c, f := rig(t)
+	if err := c.AddWish(context.Background(), 2, julemusik()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.wished) != 2 || f.wishedFor[0] != "2" || f.wishedFor[1] != "2" {
+		t.Fatalf("wished %d for %v", len(f.wished), f.wishedFor)
+	}
+	td := f.wished[0]["track_data"].(map[string]any)
+	album := td["album"].(map[string]any)
+	// What the Julemusik tracks lacked: the album's own credit and its type.
+	if album["album_type"] != "compilation" || album["artists"].([]any)[0].(map[string]any)["name"] != "Various Artists" ||
+		album["name"] != "Julemusik 2025" || album["release_date"] != "2025-10-03" || album["total_tracks"] != float64(50) ||
+		album["id"] != "66666666-7777-4888-8999-000000000000" {
+		t.Errorf("album = %v", album)
+	}
+	if td["id"] != "aaaaaaaa-0000-4000-8000-000000000019" || td["name"] != "Guld Jul" || td["track_number"] != float64(19) ||
+		td["artists"].([]any)[0].(map[string]any)["name"] != "Gulddreng" || td["duration_ms"] != float64(232000) {
+		t.Errorf("track = %v", td)
+	}
+	// A track without its own artist is the album's.
+	if a := f.wished[1]["track_data"].(map[string]any)["artists"].([]any)[0].(map[string]any)["name"]; a != "Various Artists" {
+		t.Errorf("second track's artist = %v", a)
+	}
+	if f.processed != 1 || f.processFor != "2" {
+		t.Errorf("a wishlist run should start at once for profile 2: %d, %q", f.processed, f.processFor)
+	}
+}
+
+func TestAddWishAlbumTypes(t *testing.T) {
+	for _, tc := range []struct {
+		typ  string
+		sec  []string
+		want string
+	}{
+		{"Album", nil, "album"},
+		{"Single", nil, "single"},
+		{"EP", nil, "ep"},
+		{"Album", []string{"Soundtrack"}, "album"},
+		{"Album", []string{"Live", "Compilation"}, "compilation"},
+		{"Broadcast", nil, "album"},
+	} {
+		if got := (Wish{Type: tc.typ, SecondaryTypes: tc.sec}).albumType(); got != tc.want {
+			t.Errorf("%s %v: %q, want %q", tc.typ, tc.sec, got, tc.want)
+		}
+	}
+}
+
+func TestAddWishWhileARunGoesIsBusyButAdded(t *testing.T) {
+	c, f := rig(t)
+	f.busy = true
+	if err := c.AddWish(context.Background(), 1, julemusik()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.wished) != 2 {
+		t.Errorf("the tracks should be on the wishlist anyway, %d are", len(f.wished))
+	}
+}
+
+func TestAWishSoulSyncWritesNothingForIsRefusedNotBusy(t *testing.T) {
+	c, f := rig(t)
+	f.refuseWish = true
+	err := c.AddWish(context.Background(), 2, julemusik())
+	var rejected *RejectedError
+	if !errors.As(err, &rejected) || errors.Is(err, ErrBusy) || !strings.Contains(rejected.Message, "Guld Jul") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.processed != 0 {
+		t.Error("no run for nothing added")
+	}
+}
+
+func TestAddWishNeedsAProfileAndTracks(t *testing.T) {
+	c, f := rig(t)
+	if err := c.AddWish(context.Background(), 0, julemusik()); err == nil {
+		t.Error("no profile")
+	}
+	if err := c.AddWish(context.Background(), 1, Wish{}); err == nil {
+		t.Error("no tracks")
+	}
+	if len(f.wished) != 0 {
+		t.Error("nothing should reach SoulSync")
+	}
+}
+
+func TestWishingFindsTheTracksStillWaitingOnEveryPage(t *testing.T) {
+	c, f := rig(t)
+	f.wishlist = map[string][]string{
+		"2": {"other-1", "other-2", "other-3", "aaaaaaaa-0000-4000-8000-000000000019::Julemusik 2025", "other-4"},
+		"1": {"aaaaaaaa-0000-4000-8000-000000000001"},
+	}
+	got, err := c.Wishing(context.Background(), 2, []string{"aaaaaaaa-0000-4000-8000-000000000019", "aaaaaaaa-0000-4000-8000-000000000001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Guld Jul is on page 2, under a second album's key; Tinka is on profile 1's list, not 2's.
+	if len(got) != 1 || !got["aaaaaaaa-0000-4000-8000-000000000019"] {
+		t.Errorf("waiting = %v", got)
 	}
 }
 

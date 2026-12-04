@@ -335,6 +335,25 @@ h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.03em; }
 .tracklist .have { color: var(--green); text-align: center; }
 .tracklist .have.off { color: var(--faint); }
 .tracklist li.missing .name { color: var(--muted-2); }
+.tracklist .track-artist { color: var(--faint); }
+.tracklist.picking li { cursor: pointer; }
+.tracklist.picking li.picked { background: oklch(0.55 0.2 290 / .1); }
+.tracklist .num.pick { text-align: center; }
+.tracklist .num.pick input { width: 17px; height: 17px; accent-color: oklch(0.6 0.2 290); vertical-align: -3px; cursor: pointer; }
+.btn.small { padding: 6px 14px; font-size: 13px; border-radius: 8px; }
+/* the picked-tracks bar stays in view while the list scrolls under it */
+.pick-bar {
+  position: sticky; bottom: 16px; z-index: 5; margin-top: 16px; padding: 12px 14px;
+  border: 1px solid var(--border-2); border-radius: 14px; background: var(--surface-solid);
+  box-shadow: 0 8px 28px oklch(0 0 0 / .28); display: grid; gap: 8px;
+}
+.pick-bar-row { display: flex; align-items: center; gap: 10px; }
+.pick-count { flex: 1; font-size: 14px; font-weight: 600; }
+.req-picked { font-size: 12px; color: var(--faint); margin-top: 2px; overflow-wrap: anywhere; }
+.kind-pill.tracks { background: oklch(0.55 0.17 250 / .92); }
+@media (max-width: 640px) {
+  .pick-bar { bottom: calc(84px + env(safe-area-inset-bottom)); }
+}
 
 @media (max-width: 640px) {
   .topbar { padding: 14px 16px; }

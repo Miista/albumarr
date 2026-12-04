@@ -349,6 +349,160 @@ func (c *Client) Add(ctx context.Context, p Playlist, profile int64) (string, er
 	return id, nil
 }
 
+// Wish is some tracks of one album, to be put on a profile's wishlist. It
+// carries the album as MusicBrainz knows it, so SoulSync files the tracks under
+// the right album: a compilation under Various Artists, not under each track's
+// artist, which is what happens when a track arrives without its album's credit.
+type Wish struct {
+	AlbumID        string      `json:"albumId"`             // MusicBrainz release-group ID
+	ReleaseID      string      `json:"releaseId,omitempty"` // the release the track list came from, if known
+	Album          string      `json:"album"`
+	AlbumArtist    string      `json:"albumArtist"`
+	Type           string      `json:"type,omitempty"`           // MusicBrainz primary type: Album, Single, EP, …
+	SecondaryTypes []string    `json:"secondaryTypes,omitempty"` // Compilation, Soundtrack, …
+	Date           string      `json:"date,omitempty"`           // release date, YYYY[-MM[-DD]]
+	TrackTotal     int         `json:"trackTotal,omitempty"`
+	Tracks         []WishTrack `json:"tracks"`
+}
+
+// WishTrack is one track of a Wish.
+type WishTrack struct {
+	Recording  string `json:"recording"` // MusicBrainz recording ID: the wishlist's track ID
+	Title      string `json:"title"`
+	Artist     string `json:"artist"`
+	Disc       int    `json:"disc"`
+	Number     int    `json:"number"`
+	DurationMs int    `json:"durationMs,omitempty"`
+}
+
+// albumType is the release type in the words SoulSync's wishlist uses (Spotify's).
+// A compilation is a secondary type in MusicBrainz, so it is looked for first.
+func (w Wish) albumType() string {
+	for _, s := range w.SecondaryTypes {
+		if strings.EqualFold(s, "Compilation") {
+			return "compilation"
+		}
+	}
+	switch strings.ToLower(w.Type) {
+	case "single":
+		return "single"
+	case "ep":
+		return "ep"
+	}
+	return "album"
+}
+
+// trackData is one track in the shape SoulSync's wishlist stores (its
+// spotify_data): what its own "add to wishlist" sends, keyed by the recording.
+func (w Wish) trackData(t WishTrack) map[string]any {
+	album := map[string]any{
+		"name":         w.Album,
+		"album_type":   w.albumType(),
+		"artists":      []map[string]string{{"name": w.AlbumArtist}},
+		"release_date": w.Date,
+		"total_tracks": w.TrackTotal,
+		"images":       []map[string]any{{"url": "https://coverartarchive.org/release-group/" + w.AlbumID + "/front-500"}},
+	}
+	if w.ReleaseID != "" {
+		album["id"] = w.ReleaseID
+	}
+	artist := t.Artist
+	if artist == "" {
+		artist = w.AlbumArtist
+	}
+	d := map[string]any{
+		"id":           t.Recording,
+		"name":         t.Title,
+		"artists":      []map[string]string{{"name": artist}},
+		"album":        album,
+		"track_number": t.Number,
+		"disc_number":  t.Disc,
+		"source":       "musicbrainz",
+	}
+	if t.DurationMs > 0 {
+		d["duration_ms"] = t.DurationMs
+	}
+	return d
+}
+
+// AddWish puts the tracks on the profile's wishlist and starts a wishlist run
+// at once, rather than waiting for SoulSync's own timer. A run that could not
+// be started (one is going) is ErrBusy: the tracks are on the wishlist, the next
+// run takes them. A track SoulSync turns down stops it there, with its words.
+func (c *Client) AddWish(ctx context.Context, profile int64, w Wish) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	if profile <= 0 {
+		return fmt.Errorf("soulsync: a wish needs a profile to belong to")
+	}
+	if len(w.Tracks) == 0 {
+		return ErrBadLink
+	}
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	for _, t := range w.Tracks {
+		body := map[string]any{
+			"track_data":     w.trackData(t),
+			"source_type":    "albumarr",
+			"failure_reason": "Requested in albumarr",
+		}
+		// 409 here is not a busy pipeline but SoulSync writing nothing: the
+		// profile may not request music, or hides explicit tracks (api/wishlist.py).
+		err := c.callAs(ctx, http.MethodPost, "/api/v1/wishlist", profile, body, nil)
+		if errors.Is(err, ErrBusy) {
+			return &RejectedError{Message: fmt.Sprintf("SoulSync would not put %q on the wishlist for this person", t.Title)}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return c.callAs(ctx, http.MethodPost, "/api/v1/wishlist/process", profile, map[string]any{}, nil)
+}
+
+// Wishing reports which of the recordings are still on the profile's wishlist:
+// a track leaves it once it is downloaded. SoulSync keys a second album's copy
+// of a track "<id>::<album>", so that counts as the track too.
+func (c *Client) Wishing(ctx context.Context, profile int64, recordings []string) (map[string]bool, error) {
+	if !c.Enabled() {
+		return nil, ErrNotConfigured
+	}
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	want := map[string]bool{}
+	for _, r := range recordings {
+		want[r] = true
+	}
+	out := map[string]bool{}
+	for page := 1; page <= 50; page++ {
+		var res struct {
+			Data struct {
+				Tracks []struct {
+					TrackID        string `json:"track_id"`
+					SpotifyTrackID string `json:"spotify_track_id"`
+				} `json:"tracks"`
+			} `json:"data"`
+			Pagination struct {
+				TotalPages int `json:"total_pages"`
+			} `json:"pagination"`
+		}
+		path := fmt.Sprintf("/api/v1/wishlist?page=%d&limit=200", page)
+		if err := c.callAs(ctx, http.MethodGet, path, profile, nil, &res); err != nil {
+			return nil, err
+		}
+		for _, t := range res.Data.Tracks {
+			id, _, _ := strings.Cut(firstOf(t.SpotifyTrackID, t.TrackID), "::")
+			if want[id] {
+				out[id] = true
+			}
+		}
+		if page >= res.Pagination.TotalPages {
+			break
+		}
+	}
+	return out, nil
+}
+
 // Status reads where a mirrored playlist's tracks are.
 func (c *Client) Status(ctx context.Context, mirrorID string) (Status, error) {
 	if !c.Enabled() {
@@ -371,6 +525,12 @@ func (c *Client) Status(ctx context.Context, mirrorID string) (Status, error) {
 // call sends a request with the API key and decodes the answer. A 4xx carries
 // SoulSync's own message as a RejectedError; anything else that fails is ErrUnavailable.
 func (c *Client) call(ctx context.Context, method, path string, in, out any) error {
+	return c.callAs(ctx, method, path, 0, in, out)
+}
+
+// callAs is call on behalf of a profile (X-Profile-Id), which /api/v1 honours
+// for an admin key. 0 is the key's own.
+func (c *Client) callAs(ctx context.Context, method, path string, profile int64, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -385,6 +545,9 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Accept", "application/json")
+	if profile > 0 {
+		req.Header.Set("X-Profile-Id", strconv.FormatInt(profile, 10))
+	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

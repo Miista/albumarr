@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -17,12 +18,25 @@ import (
 
 // fakePlaylists is SoulSync having read a playlist link as the given playlist.
 type fakePlaylists struct {
-	pl       soulsync.Playlist
-	profiles []soulsync.Profile
+	pl        soulsync.Playlist
+	profiles  []soulsync.Profile
+	tracksFor string
+	picked    []string
+	tracksErr error
 }
 
 func (f *fakePlaylists) SoulSyncProfiles(context.Context) ([]soulsync.Profile, error) {
 	return f.profiles, nil
+}
+
+func (f *fakePlaylists) TracksEnabled() bool { return true }
+
+func (f *fakePlaylists) SubmitTracks(_ context.Context, _ auth.Principal, id string, recordings []string) (requests.Outcome, error) {
+	f.tracksFor, f.picked = id, recordings
+	if f.tracksErr != nil {
+		return requests.Outcome{}, f.tracksErr
+	}
+	return requests.Outcome{Result: string(requests.ResultPending), Record: requests.Record{Kind: requests.KindTracks, Tracks: len(recordings)}}, nil
 }
 
 func (f *fakePlaylists) PlaylistsEnabled() bool { return true }
@@ -37,6 +51,33 @@ func (f *fakePlaylists) PendingPlaylist(soulsync.Playlist) (requests.Record, boo
 
 func (f *fakePlaylists) SubmitPlaylist(context.Context, auth.Principal, string, string, string) (requests.Outcome, error) {
 	return requests.Outcome{}, nil
+}
+
+func TestRequestingTracksPassesOnlyTheIDs(t *testing.T) {
+	pl := &fakePlaylists{}
+	mux := http.NewServeMux()
+	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, adminAuth(), &fakeUsers{}, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
+		Playlists(pl).Routes(mux)
+	const id = "b1392450-e666-3926-a536-22c65f834433"
+
+	rec := postBody(mux, "/api/album/"+id+"/tracks/request", `{"recordings":["r1","r2"]}`, guard)
+	if rec.Code != http.StatusAccepted || pl.tracksFor != id || len(pl.picked) != 2 || pl.picked[1] != "r2" {
+		t.Fatalf("%d %s, for %q picked %v", rec.Code, rec.Body, pl.tracksFor, pl.picked)
+	}
+	if !strings.Contains(rec.Body.String(), `"result":"pending"`) {
+		t.Errorf("body = %s", rec.Body)
+	}
+
+	pl.tracksErr = requests.ErrBadTracks
+	if rec := postBody(mux, "/api/album/"+id+"/tracks/request", `{"recordings":["x"]}`, guard); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad tracks: %d", rec.Code)
+	}
+	if rec := postBody(mux, "/api/album/"+id+"/tracks/request", `{"recordings":["x"],"title":"forged"}`, guard); rec.Code != http.StatusBadRequest {
+		t.Errorf("an unknown field must be refused: %d", rec.Code)
+	}
+	if rec := postBody(mux, "/api/album/"+id+"/tracks/request", `{"recordings":["x"]}`, nil); rec.Code != http.StatusForbidden {
+		t.Errorf("without the write guard: %d", rec.Code)
+	}
 }
 
 func TestLinkingAPersonToASoulSyncProfile(t *testing.T) {

@@ -611,11 +611,12 @@
       <div class="req-row" :class="{ dragging: drag && drag.active && drag.id === r.id }" :style="rowShift(r) ? { transform: 'translateX(' + rowShift(r) + 'px)' } : null"
            @pointerdown="swipeStart($event, r)" @pointermove="swipeMove($event, r)" @pointerup="swipeEnd($event, r)" @pointercancel="drag = null">
         <button type="button" class="req-open" @click="openRequest(r)" :aria-label="'Open ' + r.title">
-          <span class="req-cover cover" :style="{ '--hue': hueFor(r.title) }"><span class="cover-fallback">{{ r.title }}</span><img v-if="r.kind !== 'playlist' || r.image" :src="r.kind === 'playlist' ? r.image : '/api/cover/' + r.albumId" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.remove()"></span>
+          <span class="req-cover cover" :style="{ '--hue': hueFor(r.title) }"><span class="cover-fallback">{{ r.title }}</span><img v-if="r.kind !== 'playlist' || r.image" :src="r.kind === 'playlist' ? r.image : '/api/cover/' + reqAlbum(r)" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.remove()"></span>
         </button>
         <div class="req-text">
-          <div class="title">{{ r.title }}</div>
-          <div class="artist"><span class="kind-pill playlist inline-pill" v-if="r.kind === 'playlist'">Playlist</span>{{ r.artist }}<span class="faint" v-if="r.kind === 'playlist' && r.tracks"> · {{ r.tracks }} tracks</span></div>
+          <div class="title">{{ reqSubject(r) }}</div>
+          <div class="artist"><span class="kind-pill playlist inline-pill" v-if="r.kind === 'playlist'">Playlist</span><span class="kind-pill tracks inline-pill" v-if="r.kind === 'tracks'">{{ r.tracks === 1 ? 'Track' : 'Tracks' }}</span>{{ r.artist }}<span class="faint" v-if="r.kind === 'playlist' && r.tracks"> · {{ r.tracks }} tracks</span><span class="faint" v-if="r.kind === 'tracks' && r.tracks === 1"> · from {{ r.title }}</span></div>
+          <div class="req-picked" v-if="r.kind === 'tracks' && r.wish && r.wish.tracks.length > 1">{{ r.wish.tracks.map((t) => t.title).join(' · ') }}</div>
           <div class="req-who" v-if="canApprove()">{{ r.requester.name }}</div>
           <div class="req-meta">Asked {{ ago(r.createdAt) }}<span v-if="r.decidedBy"> · {{ r.state === 'declined' ? 'declined' : 'approved' }}{{ r.autoApproved ? ' automatically' : ' by ' + r.decidedBy.name }} {{ ago(r.decidedAt) }}</span></div>
           <div class="req-reason" v-if="r.state === 'declined' && r.declineReason">“{{ r.declineReason }}”</div>
@@ -727,14 +728,18 @@
       <div class="sheet-tracks" v-else-if="detail">
         <div class="tracks-head">
           <h3>Tracks</h3>
-          <span class="faint" v-if="trackNote()">{{ trackNote() }}</span>
+          <span class="faint" v-if="trackNote() && !picking">{{ trackNote() }}</span>
+          <button type="button" class="btn small" v-if="mayPick() && !picking" @click="startPicking()">Pick tracks</button>
+          <span class="faint" v-if="picking">Tick the ones you want.</span>
         </div>
+        <p class="ok-text" v-if="pickNote" role="status">{{ pickNote }}</p>
         <div v-for="g in discs()" :key="g.disc">
           <div class="disc-label" v-if="discs().length > 1">Disc {{ g.disc }}</div>
-          <ol class="tracklist">
-            <li v-for="t in g.tracks" :class="{ missing: t.hasFile === false }">
-              <span class="num">{{ t.number }}</span>
-              <span class="name">{{ t.title }}</span>
+          <ol class="tracklist" :class="{ picking }">
+            <li v-for="t in g.tracks" :class="{ missing: t.hasFile === false, picked: picking && picked[t.recording] }" @click="togglePick(t)">
+              <span class="num" v-if="!picking">{{ t.number }}</span>
+              <span class="num pick" v-else><input type="checkbox" :checked="!!picked[t.recording]" :disabled="!t.recording" @click.stop @change="togglePick(t)" :aria-label="'Pick ' + t.title"></span>
+              <span class="name">{{ t.title }}<span class="track-artist" v-if="t.artist"> · {{ t.artist }}</span></span>
               <span class="have" v-if="t.hasFile === true" title="On disk" aria-label="On disk">&#10003;</span>
               <span class="have off" v-else-if="t.hasFile === false" title="Not on disk" aria-label="Not on disk">&ndash;</span>
               <span class="dur">{{ fmtDuration(t.durationMs) }}</span>
@@ -742,6 +747,14 @@
           </ol>
         </div>
         <p class="note-text" v-if="!tracks().length">No track list is available for this album.</p>
+        <div class="pick-bar" v-if="picking" role="region" aria-label="Picked tracks">
+          <p class="error-text" v-if="pickError" role="alert">{{ pickError }}</p>
+          <div class="pick-bar-row">
+            <span class="pick-count">{{ pickCount() ? pickCount() + (pickCount() === 1 ? ' track' : ' tracks') : 'No tracks picked' }}</span>
+            <button type="button" class="btn" @click="stopPicking()" :disabled="pickBusy">Cancel</button>
+            <button type="button" class="btn primary" @click="requestPicked()" :disabled="pickBusy || !pickCount()"><span class="spinner" v-if="pickBusy"></span>Request</button>
+          </div>
+        </div>
       </div>
   </main>
 

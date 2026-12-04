@@ -9,14 +9,19 @@
 package requests
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/Miista/albumarr/internal/db"
+	"github.com/Miista/albumarr/internal/soulsync"
 )
 
 // State of a request.
@@ -40,10 +45,17 @@ type Kind string
 const (
 	KindAlbum    Kind = "album"
 	KindPlaylist Kind = "playlist"
+	// KindTracks is some tracks of an album, put on the requester's SoulSync wishlist.
+	KindTracks Kind = "tracks"
 )
 
 // PlaylistPrefix starts the AlbumID of a playlist request: "playlist:<source>:<key>".
 const PlaylistPrefix = "playlist:"
+
+// TracksPrefix starts the AlbumID of a track request: "tracks:<release group>:<pick>",
+// where pick names the set of tracks, so asking for the same tracks again is the
+// same request and asking for others is another.
+const TracksPrefix = "tracks:"
 
 // Record is one request.
 type Record struct {
@@ -63,6 +75,9 @@ type Record struct {
 	Tracks int    `json:"tracks,omitempty"`
 	Target string `json:"-"`
 
+	// Track requests only: the album and the tracks that were picked.
+	Wish *soulsync.Wish `json:"wish,omitempty"`
+
 	Requester     Person     `json:"requester"`
 	DecidedBy     *Person    `json:"decidedBy,omitempty"`
 	DecidedAt     *time.Time `json:"decidedAt,omitempty"`
@@ -70,6 +85,35 @@ type Record struct {
 	DeclineReason string     `json:"declineReason,omitempty"`
 	LidarrResult  string     `json:"lidarrResult,omitempty"` // what Lidarr did when it was approved
 	CreatedAt     time.Time  `json:"createdAt"`
+}
+
+// ReleaseGroup is the album a request is about: its own ID for an album, the
+// album the tracks are from for a track request, and nothing for a playlist.
+func (r Record) ReleaseGroup() string {
+	switch r.Kind {
+	case KindPlaylist:
+		return ""
+	case KindTracks:
+		if r.Wish != nil {
+			return r.Wish.AlbumID
+		}
+		rest := strings.TrimPrefix(r.AlbumID, TracksPrefix)
+		id, _, _ := strings.Cut(rest, ":")
+		return id
+	}
+	return r.AlbumID
+}
+
+// Subject is what a request is for, in a few words: the album or playlist's
+// title, the track's for one track, or "3 tracks from <album>".
+func (r Record) Subject() string {
+	if r.Kind != KindTracks || r.Wish == nil {
+		return r.Title
+	}
+	if len(r.Wish.Tracks) == 1 {
+		return r.Wish.Tracks[0].Title
+	}
+	return strconv.Itoa(len(r.Wish.Tracks)) + " tracks from " + r.Title
 }
 
 var (
@@ -81,7 +125,7 @@ var (
 
 const columns = `id, album_id, artist_id, title, artist, state, requester_sub, requester_name,
 	decided_by_sub, decided_by_name, decided_at, auto, decline_reason, lidarr_result, created_at,
-	kind, source, link, image, track_count, target`
+	kind, source, link, image, track_count, target, items`
 
 // Store is the requests table.
 type Store struct {
@@ -96,10 +140,17 @@ func scan(row interface{ Scan(...any) error }) (Record, error) {
 	var r Record
 	var decidedBySub, decidedByName string
 	var decidedAt, createdAt int64
+	var items string
 	if err := row.Scan(&r.ID, &r.AlbumID, &r.ArtistID, &r.Title, &r.Artist, &r.State, &r.Requester.Sub, &r.Requester.Name,
 		&decidedBySub, &decidedByName, &decidedAt, &r.AutoApproved, &r.DeclineReason, &r.LidarrResult, &createdAt,
-		&r.Kind, &r.Source, &r.Link, &r.Image, &r.Tracks, &r.Target); err != nil {
+		&r.Kind, &r.Source, &r.Link, &r.Image, &r.Tracks, &r.Target, &items); err != nil {
 		return Record{}, err
+	}
+	if items != "" {
+		var w soulsync.Wish
+		if err := json.Unmarshal([]byte(items), &w); err == nil {
+			r.Wish = &w
+		}
 	}
 	r.CreatedAt = time.Unix(createdAt, 0).UTC()
 	if decidedAt > 0 {
@@ -215,6 +266,48 @@ func (s *Store) CreatePendingPlaylist(p PlaylistAsk, by Person) (rec Record, cre
 	res, err := s.db.Exec(`INSERT INTO requests (kind, album_id, title, artist, source, link, image, track_count, state, requester_sub, requester_name, created_at)
 		VALUES ('playlist', ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
 		ON CONFLICT DO NOTHING`, key, clip(p.Name, maxText), clip(p.Owner, maxText), p.Source, clip(p.Link, maxLink), clip(p.Image, maxLink), p.Tracks,
+		by.Sub, clip(by.Name, maxText), s.now().Unix())
+	if err != nil {
+		return Record{}, false, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		id, err := res.LastInsertId()
+		if err != nil {
+			return Record{}, false, err
+		}
+		rec, err = s.Get(id)
+		return rec, true, err
+	}
+	rec, found, err := s.PendingFor(key)
+	if err == nil && !found {
+		err = errors.New("requests: a request conflicted but none is pending")
+	}
+	return rec, false, err
+}
+
+// TracksKey is the AlbumID of a request for these tracks of the album: the same
+// tracks in any order are the same key.
+func TracksKey(albumID string, recordings []string) string {
+	ids := append([]string{}, recordings...)
+	sort.Strings(ids)
+	sum := sha256.Sum256([]byte(strings.Join(ids, ",")))
+	return TracksPrefix + albumID + ":" + hex.EncodeToString(sum[:8])
+}
+
+// CreatePendingTracks adds a pending track request, like CreatePending.
+func (s *Store) CreatePendingTracks(w soulsync.Wish, by Person) (rec Record, created bool, err error) {
+	ids := make([]string, len(w.Tracks))
+	for i, t := range w.Tracks {
+		ids[i] = t.Recording
+	}
+	key := TracksKey(w.AlbumID, ids)
+	items, err := json.Marshal(w)
+	if err != nil {
+		return Record{}, false, err
+	}
+	res, err := s.db.Exec(`INSERT INTO requests (kind, album_id, title, artist, track_count, items, state, requester_sub, requester_name, created_at)
+		VALUES ('tracks', ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+		ON CONFLICT DO NOTHING`, key, clip(w.Album, maxText), clip(w.AlbumArtist, maxText), len(w.Tracks), string(items),
 		by.Sub, clip(by.Name, maxText), s.now().Unix())
 	if err != nil {
 		return Record{}, false, err

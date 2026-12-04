@@ -294,6 +294,12 @@ type Track struct {
 	Title      string `json:"title"`
 	DurationMs int    `json:"durationMs,omitempty"`
 	HasFile    *bool  `json:"hasFile,omitempty"`
+	// Recording is the MusicBrainz recording ID: what a track request names.
+	// Empty when the source did not say, and then the track cannot be picked.
+	Recording string `json:"recording,omitempty"`
+	// Artist is the track's own artist when it is not the album's (a guest, or
+	// anyone on a compilation). Empty means the album's.
+	Artist string `json:"artist,omitempty"`
 }
 
 // TrackSource says where a track list came from.
@@ -307,6 +313,7 @@ const (
 
 // EditionInfo describes the edition a track list came from.
 type EditionInfo struct {
+	ID            string `json:"id,omitempty"` // the MusicBrainz release ID
 	Date          string `json:"date,omitempty"`
 	Country       string `json:"country,omitempty"`
 	Label         string `json:"label,omitempty"`
@@ -375,7 +382,7 @@ func (c *Catalog) Detail(ctx context.Context, id string) (Detail, error) {
 		}
 	}
 	if merr == nil {
-		d.Tracks = editionTrackList(meta.Editions)
+		d.Tracks = editionTrackList(meta.Editions, meta.Artist)
 	}
 	return d, nil
 }
@@ -532,12 +539,12 @@ func libraryTrackList(lt []lidarr.LibraryTrack) TrackList {
 	tracks := make([]Track, 0, len(lt))
 	for _, t := range lt {
 		has := t.HasFile
-		tracks = append(tracks, Track{Disc: t.Medium, Number: t.Number, Title: t.Title, DurationMs: t.DurationMs, HasFile: &has})
+		tracks = append(tracks, Track{Disc: t.Medium, Number: t.Number, Title: t.Title, DurationMs: t.DurationMs, HasFile: &has, Recording: t.Recording})
 	}
 	return TrackList{Source: SourceLibrary, Tracks: tracks}
 }
 
-func editionTrackList(eds []lidarrmeta.Edition) TrackList {
+func editionTrackList(eds []lidarrmeta.Edition, albumArtist string) TrackList {
 	pick, ok := lidarrmeta.PickEdition(eds)
 	if !ok {
 		return TrackList{Tracks: []Track{}}
@@ -550,12 +557,16 @@ func editionTrackList(eds []lidarrmeta.Edition) TrackList {
 		if t.Position > 0 {
 			number = strconv.Itoa(t.Position)
 		}
-		tracks = append(tracks, Track{Disc: t.Disc, Number: number, Title: t.Title, DurationMs: t.DurationMs})
+		tr := Track{Disc: t.Disc, Number: number, Title: t.Title, DurationMs: t.DurationMs, Recording: t.Recording}
+		if t.Artist != albumArtist {
+			tr.Artist = t.Artist
+		}
+		tracks = append(tracks, tr)
 	}
 	return TrackList{
 		Source: SourceEdition,
 		Edition: &EditionInfo{
-			Date: pick.Date, Country: pick.Country, Label: pick.Label, Format: pick.Format,
+			ID: pick.ID, Date: pick.Date, Country: pick.Country, Label: pick.Label, Format: pick.Format,
 			TrackCount: len(pick.Tracks), EditionsTotal: len(eds),
 		},
 		Tracks: tracks,

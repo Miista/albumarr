@@ -55,6 +55,38 @@ func (s *Server) handlePlaylistPreview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// handleTracksRequest asks for some tracks of an album, named by recording. The
+// album and its tracks are read again on the server; only the IDs are taken
+// from the page.
+func (s *Server) handleTracksRequest(w http.ResponseWriter, r *http.Request) {
+	if s.lists == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !writeGuard(w, r) {
+		return
+	}
+	var body struct {
+		Recordings []string `json:"recordings"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	p := who(r)
+	id := r.PathValue("id")
+	out, err := s.lists.SubmitTracks(r.Context(), p, id, body.Recordings)
+	if err != nil {
+		s.requestFailed(w, r, err, "request for tracks of "+id)
+		return
+	}
+	s.log.Info().Str("by", p.Sub).Msg(fmt.Sprintf("%s requested %d tracks of %s: %s", p.Username, out.Record.Tracks, id, out.Result))
+	status := http.StatusCreated
+	if out.Result == string(requests.ResultPending) {
+		status = http.StatusAccepted
+	}
+	writeOutcome(w, status, out)
+}
+
 func (s *Server) handlePlaylistRequest(w http.ResponseWriter, r *http.Request) {
 	if s.lists == nil {
 		http.NotFound(w, r)
@@ -87,6 +119,8 @@ func (s *Server) playlistFailed(w http.ResponseWriter, r *http.Request, err erro
 	var rejected *soulsync.RejectedError
 	var noProfile *requests.NoProfileError
 	switch {
+	case errors.Is(err, requests.ErrBadTracks):
+		http.Error(w, "Pick one or more of this album's tracks", http.StatusBadRequest)
 	case errors.As(err, &noProfile):
 		// Only approvers get here (a plain user's request just waits), and what to
 		// do about it is theirs or an admin's to do, so it is said in full.

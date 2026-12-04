@@ -195,6 +195,47 @@ var migrations = []string{
 	// links it, or until the first approval links it by matching the person's name
 	// to a profile's. SoulSync cannot be asked by the identity provider's subject.
 	`ALTER TABLE users ADD COLUMN soulsync_profile INTEGER;`,
+
+	// 7: track requests, some tracks of an album put on the requester's SoulSync
+	// wishlist. items holds the chosen tracks as JSON. SQLite cannot change a
+	// CHECK, so the table is rebuilt with 'tracks' allowed and everything copied.
+	`CREATE TABLE requests_new (
+		id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+		album_id           TEXT    NOT NULL,
+		title              TEXT    NOT NULL,
+		artist             TEXT    NOT NULL,
+		requester_sub      TEXT    NOT NULL,
+		requester_name     TEXT    NOT NULL,
+		state              TEXT    NOT NULL CHECK (state IN ('pending', 'approved', 'declined')),
+		decided_by_sub     TEXT    NOT NULL DEFAULT '',
+		decided_by_name    TEXT    NOT NULL DEFAULT '',
+		decided_at         INTEGER NOT NULL DEFAULT 0,
+		auto               INTEGER NOT NULL DEFAULT 0,
+		decline_reason     TEXT    NOT NULL DEFAULT '',
+		lidarr_result      TEXT    NOT NULL DEFAULT '',
+		created_at         INTEGER NOT NULL,
+		artist_id          TEXT    NOT NULL DEFAULT '',
+		available_notified INTEGER NOT NULL DEFAULT 0,
+		kind               TEXT    NOT NULL DEFAULT 'album' CHECK (kind IN ('album', 'playlist', 'tracks')),
+		source             TEXT    NOT NULL DEFAULT '',
+		link               TEXT    NOT NULL DEFAULT '',
+		image              TEXT    NOT NULL DEFAULT '',
+		track_count        INTEGER NOT NULL DEFAULT 0,
+		target             TEXT    NOT NULL DEFAULT '',
+		items              TEXT    NOT NULL DEFAULT '',
+		CHECK (state = 'pending' OR decided_at > 0)
+	);
+	INSERT INTO requests_new (id, album_id, title, artist, requester_sub, requester_name, state, decided_by_sub,
+		decided_by_name, decided_at, auto, decline_reason, lidarr_result, created_at, artist_id, available_notified,
+		kind, source, link, image, track_count, target)
+	SELECT id, album_id, title, artist, requester_sub, requester_name, state, decided_by_sub,
+		decided_by_name, decided_at, auto, decline_reason, lidarr_result, created_at, artist_id, available_notified,
+		kind, source, link, image, track_count, target FROM requests;
+	DROP TABLE requests;
+	ALTER TABLE requests_new RENAME TO requests;
+	CREATE UNIQUE INDEX requests_one_pending ON requests (album_id) WHERE state = 'pending';
+	CREATE INDEX requests_by_state     ON requests (state, created_at);
+	CREATE INDEX requests_by_requester ON requests (requester_sub, created_at);`,
 }
 
 func (d *DB) migrate() error {

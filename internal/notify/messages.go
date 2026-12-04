@@ -34,22 +34,22 @@ func Compose(e Event, who Audience, appURL string, poster bool) Message {
 	artist := r.Artist
 	switch e.Type {
 	case Pending:
-		m.Title = "New request: " + r.Title
+		m.Title = "New request: " + r.Subject()
 		m.Body = artist + "\nAsked by " + r.Requester.Name + ". Waiting for approval."
 		m.Click = link(appURL, "#/approvals")
 	case AutoApproved:
-		m.Title = "Approved automatically: " + r.Title
+		m.Title = "Approved automatically: " + r.Subject()
 		m.Body = artist + "\nRequested by " + r.Requester.Name + ", who can approve their own requests."
 		m.Click = albumLink(appURL, r)
 	case Approved:
-		m.Title = "Approved: " + r.Title
+		m.Title = "Approved: " + r.Subject()
 		m.Body = artist + "\n" + e.Actor.Name + " approved it."
 		if who == Shared {
 			m.Body = artist + "\n" + e.Actor.Name + " approved " + r.Requester.Name + "'s request."
 		}
 		m.Click = albumLink(appURL, r)
 	case Declined:
-		m.Title = "Declined: " + r.Title
+		m.Title = "Declined: " + r.Subject()
 		m.Body = artist + "\n" + e.Actor.Name + " declined it."
 		if who == Shared {
 			m.Body = artist + "\n" + e.Actor.Name + " declined " + r.Requester.Name + "'s request."
@@ -59,7 +59,7 @@ func Compose(e Event, who Audience, appURL string, poster bool) Message {
 		}
 		m.Click = link(appURL, "#/requests")
 	case Available:
-		m.Title = "Available: " + r.Title
+		m.Title = "Available: " + r.Subject()
 		m.Body = artist + "\nEvery track is in your library."
 		if who == Shared {
 			m.Body = artist + "\nEvery track is in the library. Requested by " + r.Requester.Name + "."
@@ -67,12 +67,12 @@ func Compose(e Event, who Audience, appURL string, poster bool) Message {
 		m.Click = albumLink(appURL, r)
 	case Failed:
 		// It stands for the approval as well, so it says that first.
-		m.Title = "Approved, but it could not be started: " + r.Title
+		m.Title = "Approved, but it could not be started: " + r.Subject()
 		m.Body = artist + "\nIt was approved, but starting it failed, so it will not begin by itself."
 		m.Click = albumLink(appURL, r)
 	}
-	if poster && r.AlbumID != "" && r.Kind != requests.KindPlaylist {
-		m.Attach = coverart.DefaultBase + "/release-group/" + r.AlbumID + "/front-500"
+	if rg := r.ReleaseGroup(); poster && rg != "" {
+		m.Attach = coverart.DefaultBase + "/release-group/" + rg + "/front-500"
 	}
 	return m
 }
@@ -83,10 +83,11 @@ func albumLink(appURL string, r requests.Record) string {
 	if r.AlbumID == "" {
 		return ""
 	}
-	if r.Kind == requests.KindPlaylist {
+	rg := r.ReleaseGroup()
+	if rg == "" {
 		return link(appURL, "#/requests") // a playlist has no page of its own
 	}
-	return link(appURL, "#album="+r.AlbumID)
+	return link(appURL, "#album="+rg)
 }
 
 // link joins the application's address and a page, or is empty when the address

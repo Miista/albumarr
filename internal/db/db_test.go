@@ -21,6 +21,58 @@ func open(t *testing.T) (*DB, string) {
 	return d, dir
 }
 
+// Migration 7 rebuilds the requests table; every request made before must come
+// through it as it was, and the one-pending rule must still hold.
+func TestTrackRequestsMigrationKeepsEveryRequest(t *testing.T) {
+	dir := t.TempDir()
+	raw, err := sql.Open("sqlite", filepath.Join(dir, File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range migrations[:6] {
+		if _, err := raw.Exec(m); err != nil {
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 6;
+		INSERT INTO requests (album_id, title, artist, requester_sub, requester_name, state, created_at, artist_id)
+			VALUES ('rg-1', 'OK Computer', 'Radiohead', 's', 'Sam', 'pending', 100, 'art-1');
+		INSERT INTO requests (kind, album_id, title, artist, requester_sub, requester_name, state, decided_by_sub, decided_by_name,
+			decided_at, created_at, source, link, track_count, target, available_notified)
+			VALUES ('playlist', 'playlist:deezer:9', 'Hits', 'Deezer', 's', 'Sam', 'approved', 'a', 'Ann', 300, 200, 'deezer', 'https://x', 40, '42', 1);`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	d, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var title, artistID, target, items string
+	var notified, tracks int
+	if err := d.QueryRow(`SELECT title, artist_id, items FROM requests WHERE album_id = 'rg-1' AND state = 'pending'`).Scan(&title, &artistID, &items); err != nil ||
+		title != "OK Computer" || artistID != "art-1" || items != "" {
+		t.Errorf("album request: %q %q %q, %v", title, artistID, items, err)
+	}
+	if err := d.QueryRow(`SELECT target, available_notified, track_count FROM requests WHERE kind = 'playlist'`).Scan(&target, &notified, &tracks); err != nil ||
+		target != "42" || notified != 1 || tracks != 40 {
+		t.Errorf("playlist request: %q %d %d, %v", target, notified, tracks, err)
+	}
+	if _, err := d.Exec(`INSERT INTO requests (kind, album_id, title, artist, requester_sub, requester_name, state, created_at, items)
+		VALUES ('tracks', 'tracks:rg-1:ab', 'OK Computer', 'Radiohead', 's', 'Sam', 'pending', 400, '{}')`); err != nil {
+		t.Errorf("a track request should now be allowed: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO requests (album_id, title, artist, requester_sub, requester_name, state, created_at)
+		VALUES ('rg-1', 'OK Computer', 'Radiohead', 't', 'Tom', 'pending', 500)`); err == nil {
+		t.Error("a second pending request for one album must still be refused")
+	}
+	if _, err := d.Exec(`INSERT INTO requests (kind, album_id, title, artist, requester_sub, requester_name, state, created_at)
+		VALUES ('song', 'x', 't', 'a', 's', 'S', 'pending', 1)`); err == nil {
+		t.Error("an unknown kind must still be refused")
+	}
+}
+
 func TestOpenCreatesAnOwnerOnlyDatabaseAndMigrates(t *testing.T) {
 	d, dir := open(t)
 	if info, _ := os.Stat(filepath.Join(dir, File)); info.Mode().Perm() != 0o600 {

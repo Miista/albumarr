@@ -94,6 +94,12 @@ function App() {
     requesting: false,
     requestNote: '',
     requestError: '',
+    // picking some tracks of the open album, to the requester's SoulSync wishlist
+    picking: false,
+    picked: {}, // recording ID -> true
+    pickBusy: false,
+    pickNote: '',
+    pickError: '',
 
     // a pasted playlist link: what SoulSync read from it, and asking for it
     linkMode: false, // the search box holds a link, so it shows a playlist, not search results
@@ -1013,6 +1019,10 @@ function App() {
       this.requestNote = '';
       this.requestError = '';
       this.requesting = false;
+      this.picking = false;
+      this.picked = {};
+      this.pickNote = '';
+      this.pickError = '';
       this.detailLoading = true;
       this.coverLoaded = false;
       this.selected = card;
@@ -1068,6 +1078,64 @@ function App() {
         if (this.selected && this.selected.id === id) this.requestError = e.message;
       } finally {
         this.requesting = false;
+      }
+    },
+
+    // --- some tracks of the open album ---
+
+    // mayPick: tracks of this album can be asked for one by one. They go to
+    // SoulSync, so like playlists they do not need Lidarr (canPickTracks says
+    // SoulSync is there and the track list names its recordings).
+    mayPick() {
+      return !!this.detail && this.detail.canPickTracks && this.mayRequestPlaylist();
+    },
+
+    startPicking() {
+      this.picking = true;
+      this.picked = {};
+      this.pickNote = '';
+      this.pickError = '';
+    },
+
+    stopPicking() {
+      this.picking = false;
+      this.picked = {};
+      this.pickError = '';
+    },
+
+    togglePick(t) {
+      if (!this.picking || !t.recording) return;
+      this.picked[t.recording] = !this.picked[t.recording];
+    },
+
+    pickCount() {
+      return Object.values(this.picked).filter(Boolean).length;
+    },
+
+    // requestPicked asks for the ticked tracks. They go to the asker's own SoulSync
+    // wishlist, after an approver says yes (at once for an approver's own).
+    async requestPicked() {
+      if (this.pickBusy || !this.selected || !this.pickCount()) return;
+      const id = this.selected.id;
+      const recordings = Object.keys(this.picked).filter((k) => this.picked[k]);
+      this.pickBusy = true;
+      this.pickError = '';
+      this.pickNote = '';
+      try {
+        const data = await this.send('/api/album/' + id + '/tracks/request', { recordings });
+        if (!this.selected || this.selected.id !== id) return;
+        const n = recordings.length === 1 ? 'The track' : 'The ' + recordings.length + ' tracks';
+        this.pickNote = {
+          added: n + (recordings.length === 1 ? ' is' : ' are') + ' on your wishlist and being looked for.',
+          pending: 'Requested. An approver will look at it first.',
+          added_unsearched: n + (recordings.length === 1 ? ' is' : ' are') + ' on your wishlist. The search starts with the next run.',
+        }[data.result] || 'Requested.';
+        this.picking = false;
+        this.picked = {};
+      } catch (e) {
+        if (this.selected && this.selected.id === id) this.pickError = e.message;
+      } finally {
+        this.pickBusy = false;
       }
     },
 
@@ -1301,7 +1369,20 @@ function App() {
         return;
       }
       if (r.kind === 'playlist') return; // a playlist has no page here; SoulSync has it
-      this.open({ id: r.albumId, title: r.title, artist: r.artist, secondaryTypes: [], cover: '/api/cover/' + r.albumId });
+      const id = this.reqAlbum(r);
+      this.open({ id, title: r.title, artist: r.artist, secondaryTypes: [], cover: '/api/cover/' + id });
+    },
+
+    // reqAlbum is the album a request is about: for some tracks, the album they are from.
+    reqAlbum(r) {
+      return r.kind === 'tracks' && r.wish ? r.wish.albumId : r.albumId;
+    },
+
+    // reqSubject names a request: the album or playlist, the one track, or "3 tracks from …".
+    reqSubject(r) {
+      if (r.kind !== 'tracks' || !r.wish) return r.title;
+      if (r.wish.tracks.length === 1) return r.wish.tracks[0].title;
+      return r.wish.tracks.length + ' tracks from ' + r.title;
     },
 
     // --- swipe a row to reveal Delete, as on iOS (touch only) ---
