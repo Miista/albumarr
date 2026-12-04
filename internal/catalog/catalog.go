@@ -1,7 +1,7 @@
-// Package catalog is albumarr's model of an album. What exists comes from two
+// Package catalog is soulseerr's model of an album. What exists comes from two
 // places: MusicBrainz answers searches (its ranking is the best), and Lidarr's
 // hosted metadata service gives an album's details and track list in one
-// cached call. What you have comes from SoulSync, which albumarr is a front for:
+// cached call. What you have comes from SoulSync, which soulseerr is a front for:
 // it says which albums and tracks are already in the library. Any one source
 // being unreachable degrades the answer — a missing chip, a missing track list —
 // instead of failing it.
@@ -15,10 +15,10 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/Miista/albumarr/internal/coverart"
-	"github.com/Miista/albumarr/internal/lidarrmeta"
-	"github.com/Miista/albumarr/internal/musicbrainz"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/coverart"
+	"github.com/Miista/soulseerr/internal/lidarrmeta"
+	"github.com/Miista/soulseerr/internal/musicbrainz"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 // ErrInvalidID is returned for an album ID that is not a MusicBrainz UUID.

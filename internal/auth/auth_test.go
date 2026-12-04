@@ -10,8 +10,8 @@ import (
 	"github.com/miista/authy"
 	"github.com/rs/zerolog"
 
-	"github.com/Miista/albumarr/internal/issues"
-	"github.com/Miista/albumarr/internal/users"
+	"github.com/Miista/soulseerr/internal/issues"
+	"github.com/Miista/soulseerr/internal/users"
 )
 
 type fakeDir struct {

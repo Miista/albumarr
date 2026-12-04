@@ -28,7 +28,7 @@ const (
 )
 
 // All is every event the shared channel can be sent, in the order a page lists them.
-// What happens after SoulSync has a request is SoulSync's to tell, not albumarr's.
+// What happens after SoulSync has a request is SoulSync's to tell, not soulseerr's.
 var All = []Type{Pending, AutoApproved, Approved, Declined, Failed}
 
 // ForRequesters is what a person can ask to hear about their own requests.

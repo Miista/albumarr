@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Miista/albumarr/internal/issues"
+	"github.com/Miista/soulseerr/internal/issues"
 )
 
-// fake is a SoulSync that answers the routes albumarr uses with what SoulSync
+// fake is a SoulSync that answers the routes soulseerr uses with what SoulSync
 // answers, as read from its source (api/source_playlists.py, web_server.py,
 // api/mirrored_playlists.py).
 type fake struct {
@@ -298,7 +298,7 @@ func TestAnAdminKeyPassesTheCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !c.Enabled() || len(c.Issues(context.Background())) != 0 {
-		t.Error("an admin key is all albumarr needs")
+		t.Error("an admin key is all soulseerr needs")
 	}
 }
 

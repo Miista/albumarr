@@ -8,10 +8,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Miista/albumarr/internal/auth"
-	"github.com/Miista/albumarr/internal/catalog"
-	"github.com/Miista/albumarr/internal/musicbrainz"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/auth"
+	"github.com/Miista/soulseerr/internal/catalog"
+	"github.com/Miista/soulseerr/internal/musicbrainz"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 // Playlists is SoulSync, which takes playlist requests: it reads a pasted link, and

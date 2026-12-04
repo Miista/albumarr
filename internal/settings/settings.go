@@ -1,12 +1,12 @@
 // Package settings implements the env-var override convention reaparr uses:
-// every field is pinned by exactly one env var, ALBUMARR_SETTING_<KEY> (see
+// every field is pinned by exactly one env var, SOULSEERR_SETTING_<KEY> (see
 // EnvVar), derived from the field's key, for example "ntfy.url" ->
-// ALBUMARR_SETTING_NTFY_URL. If that env var is set and not empty it wins over
+// SOULSEERR_SETTING_NTFY_URL. If that env var is set and not empty it wins over
 // the persisted store and the field is reported as managed, so the UI can
 // render it read-only with the env var's name. Otherwise the persisted value
 // applies and can be edited from the settings page.
 //
-// ALBUMARR_SETTINGS_READONLY=true locks every field, for a deployment whose port
+// SOULSEERR_SETTINGS_READONLY=true locks every field, for a deployment whose port
 // anyone can reach.
 package settings
 
@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	envPrefix   = "ALBUMARR_SETTING_"
-	readOnlyEnv = "ALBUMARR_SETTINGS_READONLY"
+	envPrefix   = "SOULSEERR_SETTING_"
+	readOnlyEnv = "SOULSEERR_SETTINGS_READONLY"
 )
 
 // EnvVar returns the env var that pins the field with the given key.

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Miista/albumarr/internal/requests"
+	"github.com/Miista/soulseerr/internal/requests"
 )
 
 func rec() requests.Record {
@@ -31,7 +31,7 @@ func TestEveryEventReadsRightForEachAudience(t *testing.T) {
 		{"declined on the shared channel", Event{Type: Declined, Request: withReason(""), Actor: anna}, Shared, "Declined: OK Computer", []string{"anna declined alice's request"}},
 		{"failed", Event{Type: Failed, Request: rec()}, Requester, "Approved, starting later: OK Computer", []string{"next run"}},
 	} {
-		m := Compose(tc.e, tc.who, "http://albumarr.example:8768", false)
+		m := Compose(tc.e, tc.who, "http://soulseerr.example:8768", false)
 		if m.Title != tc.title {
 			t.Errorf("%s: title %q, want %q", tc.name, m.Title, tc.title)
 		}
@@ -49,12 +49,12 @@ func TestEveryEventReadsRightForEachAudience(t *testing.T) {
 func withReason(s string) requests.Record { r := rec(); r.DeclineReason = s; return r }
 
 func TestLinksPointWhereTheEventIsAndAreLeftOutWithoutAnAppAddress(t *testing.T) {
-	const app = "http://albumarr.example:8768/"
+	const app = "http://soulseerr.example:8768/"
 	for typ, want := range map[Type]string{
-		Pending:  "http://albumarr.example:8768/#/approvals",
-		Approved: "http://albumarr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
-		Failed:   "http://albumarr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
-		Declined: "http://albumarr.example:8768/#/requests",
+		Pending:  "http://soulseerr.example:8768/#/approvals",
+		Approved: "http://soulseerr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
+		Failed:   "http://soulseerr.example:8768/#album=b1392450-e666-3926-a536-22c65f834433",
+		Declined: "http://soulseerr.example:8768/#/requests",
 	} {
 		if got := Compose(Event{Type: typ, Request: rec()}, Shared, app, false).Click; got != want {
 			t.Errorf("%s: click %q, want %q", typ, got, want)

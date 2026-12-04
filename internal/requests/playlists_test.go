@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Miista/albumarr/internal/auth"
-	"github.com/Miista/albumarr/internal/catalog"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/auth"
+	"github.com/Miista/soulseerr/internal/catalog"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 const spotifyLink = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Miista/albumarr/internal/db"
+	"github.com/Miista/soulseerr/internal/db"
 )
 
 func open(t *testing.T) (*Directory, string) {

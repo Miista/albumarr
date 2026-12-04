@@ -1,6 +1,6 @@
 // Package soulsync hands playlists to SoulSync (github.com/Nezreka/SoulSync), which
 // does everything after that: matching, downloading, tagging, filing and syncing.
-// albumarr only reads a pasted link, saves it in SoulSync as a mirrored playlist,
+// soulseerr only reads a pasted link, saves it in SoulSync as a mirrored playlist,
 // starts SoulSync's pipeline for it once, and later asks whether every track is in
 // the library.
 //
@@ -24,7 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Miista/albumarr/internal/issues"
+	"github.com/Miista/soulseerr/internal/issues"
 )
 
 // Sources a link can come from: the names SoulSync's own link detection gives them
@@ -36,7 +36,7 @@ const (
 	YouTube       = "youtube"
 )
 
-// ValidSource reports whether s is a source albumarr can hand to SoulSync.
+// ValidSource reports whether s is a source soulseerr can hand to SoulSync.
 func ValidSource(s string) bool {
 	switch s {
 	case SpotifyPublic, ITunesLink, Deezer, YouTube:
@@ -56,9 +56,9 @@ var (
 	ErrBusy = errors.New("soulsync: a playlist pipeline is already running")
 	// ErrUnavailable means SoulSync could not be reached or answered with a fault.
 	ErrUnavailable = errors.New("soulsync: unavailable")
-	// ErrReadOnlyKey means the API key is a read key. albumarr writes (it saves
+	// ErrReadOnlyKey means the API key is a read key. soulseerr writes (it saves
 	// playlists, for other people's profiles), and only an admin key may.
-	ErrReadOnlyKey = errors.New("soulsync: the API key is read-only, albumarr needs an admin key")
+	ErrReadOnlyKey = errors.New("soulsync: the API key is read-only, soulseerr needs an admin key")
 	// ErrKeyRejected means SoulSync did not accept the key at all. It is also
 	// ErrUnavailable: to whoever asked, SoulSync cannot be used.
 	ErrKeyRejected = errors.New("soulsync: the API key was refused")
@@ -158,20 +158,20 @@ func (c *Client) Issues(ctx context.Context) []issues.Issue {
 	case errors.Is(err, ErrReadOnlyKey):
 		return []issues.Issue{{
 			ID: "soulsync-key-read-only", Severity: issues.Error, Title: "SoulSync's API key is read-only",
-			Detail: "albumarr saves playlists in SoulSync for the person who asked, and a read key may not. Playlist requests are off.",
-			Fix:    "In SoulSync, create an API key with the admin scope (Settings → SoulSync API), put it in ALBUMARR_SETTING_SOULSYNC_API_KEY and restart albumarr.",
+			Detail: "soulseerr saves playlists in SoulSync for the person who asked, and a read key may not. Playlist requests are off.",
+			Fix:    "In SoulSync, create an API key with the admin scope (Settings → SoulSync API), put it in SOULSEERR_SETTING_SOULSYNC_API_KEY and restart soulseerr.",
 		}}
 	case errors.Is(err, ErrKeyRejected):
 		return []issues.Issue{{
 			ID: "soulsync-key-rejected", Severity: issues.Error, Title: "SoulSync rejected the API key",
-			Detail: "albumarr reached SoulSync, but it did not accept the key, so playlist requests cannot be approved.",
-			Fix:    "Create an admin API key in SoulSync (Settings → SoulSync API), put it in ALBUMARR_SETTING_SOULSYNC_API_KEY and restart albumarr.",
+			Detail: "soulseerr reached SoulSync, but it did not accept the key, so playlist requests cannot be approved.",
+			Fix:    "Create an admin API key in SoulSync (Settings → SoulSync API), put it in SOULSEERR_SETTING_SOULSYNC_API_KEY and restart soulseerr.",
 		}}
 	default:
 		return []issues.Issue{{
 			ID: "soulsync-unreachable", Severity: issues.Error, Title: "SoulSync cannot be reached",
-			Detail: "albumarr could not get an answer from SoulSync. It may be down or restarting, or the address may be wrong. Playlist requests cannot be approved meanwhile.",
-			Fix:    "Check that SoulSync is running and that ALBUMARR_SETTING_SOULSYNC_URL is right, then check again.",
+			Detail: "soulseerr could not get an answer from SoulSync. It may be down or restarting, or the address may be wrong. Playlist requests cannot be approved meanwhile.",
+			Fix:    "Check that SoulSync is running and that SOULSEERR_SETTING_SOULSYNC_URL is right, then check again.",
 		}}
 	}
 }
@@ -211,7 +211,7 @@ func (c *Client) Resolve(ctx context.Context, source, link, id string) (Playlist
 		return Playlist{}, err
 	}
 	// Spotify and Apple Music links can also be albums or tracks; albums are
-	// requested from Lidarr, and a track is not something albumarr requests.
+	// requested from Lidarr, and a track is not something soulseerr requests.
 	if t := str(raw["type"]); t != "" && t != "playlist" {
 		return Playlist{}, ErrNotPlaylist
 	}
@@ -423,8 +423,8 @@ func (c *Client) AddWish(ctx context.Context, profile int64, w Wish) error {
 	for _, t := range w.Tracks {
 		body := map[string]any{
 			"track_data":     w.trackData(t),
-			"source_type":    "albumarr",
-			"failure_reason": "Requested in albumarr",
+			"source_type":    "soulseerr",
+			"failure_reason": "Requested in soulseerr",
 		}
 		// 409 here is not a busy pipeline but SoulSync writing nothing: the
 		// profile may not request music, or hides explicit tracks (api/wishlist.py).

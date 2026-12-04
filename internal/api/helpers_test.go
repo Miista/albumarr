@@ -16,4 +16,4 @@ func postBody(mux http.Handler, target, body string, hdr map[string]string) *htt
 	return rec
 }
 
-var guard = map[string]string{"X-Albumarr": "1"}
+var guard = map[string]string{"X-Soulseerr": "1"}

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/Miista/albumarr/internal/requests"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/requests"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 // playlistLink is what the page sends: the link as pasted, and what SoulSync's own
@@ -128,7 +128,7 @@ func (s *Server) playlistFailed(w http.ResponseWriter, r *http.Request, err erro
 		// 422, not 409: the page reads a 409 as "someone else decided it first".
 		http.Error(w, noProfile.Error(), http.StatusUnprocessableEntity)
 	case errors.Is(err, soulsync.ErrBadLink):
-		http.Error(w, "That link is not one albumarr can read. Paste a playlist link from Spotify, Apple Music, Deezer or YouTube.", http.StatusBadRequest)
+		http.Error(w, "That link is not one soulseerr can read. Paste a playlist link from Spotify, Apple Music, Deezer or YouTube.", http.StatusBadRequest)
 	case errors.Is(err, soulsync.ErrNotPlaylist):
 		http.Error(w, "That is an album or a song, not a playlist. Search for the album instead.", http.StatusUnprocessableEntity)
 	case errors.As(err, &rejected):

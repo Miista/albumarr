@@ -7,10 +7,10 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/Miista/albumarr/internal/coverart"
-	"github.com/Miista/albumarr/internal/lidarrmeta"
-	"github.com/Miista/albumarr/internal/musicbrainz"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/coverart"
+	"github.com/Miista/soulseerr/internal/lidarrmeta"
+	"github.com/Miista/soulseerr/internal/musicbrainz"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 const (

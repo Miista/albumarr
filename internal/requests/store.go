@@ -20,8 +20,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/Miista/albumarr/internal/db"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/db"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 // State of a request.

@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Miista/albumarr/internal/auth"
-	"github.com/Miista/albumarr/internal/catalog"
-	"github.com/Miista/albumarr/internal/db"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/auth"
+	"github.com/Miista/soulseerr/internal/catalog"
+	"github.com/Miista/soulseerr/internal/db"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 const (

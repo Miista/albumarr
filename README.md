@@ -1,13 +1,13 @@
-# albumarr
+# soulseerr
 
 *Search for an album. See whether you already have it. Ask for it.*
 
-albumarr is a small request front end for [SoulSync](https://github.com/Nezreka/SoulSync),
+soulseerr is a small request front end for [SoulSync](https://github.com/Nezreka/SoulSync),
 in the spirit of Seerr for movies and TV. It searches, shows what is already in the
 library, opens an album's details and track list, and lets people **ask for a whole album,
 some of its tracks, or a pasted playlist**. Once an approver says yes, the request goes to
 SoulSync, onto the asker's own wishlist (or as their own playlist), and SoulSync does the
-rest: finding, downloading, tagging, filing. albumarr keeps no track of downloads; that is
+rest: finding, downloading, tagging, filing. soulseerr keeps no track of downloads; that is
 SoulSync's to show.
 
 ## What it does
@@ -24,7 +24,7 @@ Soundtrack, Compilation, …) as small tags, and one of two chips:
 | **Pending approval** | Someone asked for it and an approver has not decided yet. |
 
 The library chips come a moment after the results: once the cards show, the page asks
-`GET /api/library/owned?ids=…` for the albums on screen (at most 60 at a time). albumarr
+`GET /api/library/owned?ids=…` for the albums on screen (at most 60 at a time). soulseerr
 reads their track lists from the metadata service (cached, in parallel) and asks SoulSync
 about every track of all of them in one question (`POST /api/enhanced-search/library-check`,
 the route SoulSync's own search page badges its results with). It matches by title and
@@ -64,7 +64,7 @@ That is what makes SoulSync file a compilation's tracks under the compilation in
 under each track's artist. Only the album's MusicBrainz ID and the picked recording IDs
 come from the page; everything else is read again on the server.
 
-After an approval albumarr tells SoulSync to start at once (`POST /api/v1/wishlist/process`)
+After an approval soulseerr tells SoulSync to start at once (`POST /api/v1/wishlist/process`)
 rather than waiting for its timer. If SoulSync is busy the request is still approved, says
 *starts with SoulSync's next run*, and SoulSync takes it then.
 
@@ -118,7 +118,7 @@ as on iOS. With a mouse the button stays in the row and a second press confirms.
 ### Whose wishlist: SoulSync profiles
 
 Everything approved is made in the **asker's** SoulSync profile, never the approver's:
-their wishlist, their playlist, synced to their own media-server account. albumarr's API
+their wishlist, their playlist, synced to their own media-server account. soulseerr's API
 key must therefore be a SoulSync **admin** key, which may act for another profile
 (`X-Profile-Id` on `/api/v1`, `profile_id` on `mirror-playlist` since
 Nezreka/SoulSync#2379).
@@ -139,17 +139,17 @@ Albums are identified everywhere by their MusicBrainz release-group ID.
 |---|---|---|
 | **MusicBrainz** | Search | Its ranking is the best available. About one request per second is allowed, so searches are queued, cached, and typing is debounced. |
 | **Lidarr's hosted metadata service** (`api.lidarr.audio`) | Album details, editions, tracks (with recording IDs and each track's artist), artists' release groups and photos | Cached at the edge, no practical rate limit. It has no documented API for third parties, so the base URL is configurable and a failure only means "details unavailable". It is only a metadata source: no Lidarr of yours is involved. |
-| **Lidarr's image CDN** (`images.lidarr.audio`) | Covers, a cache in front of the Cover Art Archive | More dependable than archive.org's storage nodes. Covers are re-served by albumarr, so the browser never talks to anyone else. |
+| **Lidarr's image CDN** (`images.lidarr.audio`) | Covers, a cache in front of the Cover Art Archive | More dependable than archive.org's storage nodes. Covers are re-served by soulseerr, so the browser never talks to anyone else. |
 | **SoulSync** | What is in the library; taking requests | It is where the library lives and what fetches music. If it is unreachable the pages still work, just without chips, and nothing can be approved. |
 
-The SoulSync routes albumarr uses are behind one small client (`internal/soulsync`).
+The SoulSync routes soulseerr uses are behind one small client (`internal/soulsync`).
 Most are its documented `/api/v1` (wishlist); the playlist and library-check routes are
 the ones its own web UI uses, which can change with a SoulSync release, so pin the image.
 
 ## Issues
 
 An admin-only **Issues** page (a count shows in the nav) lists what is wrong with
-albumarr's own setup, each with what it means and what to do. **Check again** runs the
+soulseerr's own setup, each with what it means and what to do. **Check again** runs the
 checks at once; the nav count is remembered for 30 seconds.
 
 | Issue | Severity |
@@ -189,15 +189,15 @@ There is no "it has arrived" message: what happens after SoulSync has a request 
 SoulSync's to tell. Nobody is told about their own action. Sending is asynchronous and
 never holds up a request.
 
-Settings pin with `ALBUMARR_SETTING_NOTIFICATIONS_<ENABLED|URL|TOPIC|TAGS|AUTH|USERNAME|PASSWORD|TOKEN|PRIORITY|EMBED_POSTER|TYPES|APP_URL>`:
+Settings pin with `SOULSEERR_SETTING_NOTIFICATIONS_<ENABLED|URL|TOPIC|TAGS|AUTH|USERNAME|PASSWORD|TOKEN|PRIORITY|EMBED_POSTER|TYPES|APP_URL>`:
 a non-empty variable wins over what is saved, and the field shows **Managed by `<VAR>`**
 and is read-only. The server address and credentials lock together, so a pinned token can
-never be sent to an address typed into the page. `ALBUMARR_SETTINGS_READONLY=true` locks
+never be sent to an address typed into the page. `SOULSEERR_SETTINGS_READONLY=true` locks
 every setting on the page.
 
 ### Logging
 
-albumarr logs to stdout (`ALBUMARR_SETTING_LOG_LEVEL`, the container runs at `debug`):
+soulseerr logs to stdout (`SOULSEERR_SETTING_LOG_LEVEL`, the container runs at `debug`):
 
 - **Every request it serves**: method, path, status, bytes, time, the signed-in user's
   subject, the client address. The page's own files and `/healthz` are `debug`,
@@ -220,7 +220,7 @@ when a request fails in a way that often passes by itself.
   or more). An artist's page (`#artist=<id>`) lists every release group the metadata
   service has for them, newest first, in tabs for **Albums**, **EPs**, **Singles** and
   **More**, each card with the **In library** chip, asked for the whole page at once. The
-  artist's photo is fetched by albumarr itself, only from the image CDN, shrunk and served
+  artist's photo is fetched by soulseerr itself, only from the image CDN, shrunk and served
   as JPEG (`GET /api/artist/{id}/photo`).
 - **Light and dark** follow the device (**Auto**), or a choice in the top bar or under
   Account → Appearance, remembered in the browser and set before the first paint.
@@ -232,82 +232,82 @@ when a request fails in a way that often passes by itself.
 
 ```yaml
 services:
-  albumarr:
-    image: ghcr.io/miista/albumarr:latest
+  soulseerr:
+    image: ghcr.io/miista/soulseerr:latest
     restart: unless-stopped
     ports: ["127.0.0.1:8768:8768"]   # or put it behind your reverse proxy instead
     environment:
-      ALBUMARR_SETTING_MUSICBRAINZ_CONTACT: https://example.org/you   # required
-      ALBUMARR_SETTING_SOULSYNC_URL: http://soulsync:8008
-      ALBUMARR_SETTING_SOULSYNC_API_KEY: sk_...                       # an admin-scope SoulSync key
+      SOULSEERR_SETTING_MUSICBRAINZ_CONTACT: https://example.org/you   # required
+      SOULSEERR_SETTING_SOULSYNC_URL: http://soulsync:8008
+      SOULSEERR_SETTING_SOULSYNC_API_KEY: sk_...                       # an admin-scope SoulSync key
     volumes:
-      - albumarr-data:/app/data
+      - soulseerr-data:/app/data
 volumes:
-  albumarr-data:
+  soulseerr-data:
 ```
 
 - **Platforms and tags.** `linux/amd64` and `linux/arm64`. `latest` follows the main
   branch, `1.2.3` and `1.2` follow releases, and a short commit id pins an exact build.
   Each image carries a build provenance attestation and an SBOM.
 - **What is in it.** The static binary and nothing else (distroless: no shell, no package
-  manager). `albumarr version` prints the version.
+  manager). `soulseerr version` prints the version.
 - **Who it runs as.** uid 65532 unless you choose another (`user: "1000:1000"`). A bind
   mount must be writable by that user. The root filesystem can be read-only.
 - **Health.** The image has a `HEALTHCHECK` on its own `/healthz`.
 - **Before anyone can reach it.** A fresh install has no login: **the first visitor creates
-  the admin account**. Keep the port private until you have, or set the `ALBUMARR_OIDC_*`
+  the admin account**. Keep the port private until you have, or set the `SOULSEERR_OIDC_*`
   variables first, which keeps setup closed.
 - **Updating and backing up.** The database migrates itself at start, and an older build
-  refuses a database from a newer schema, so keep `backup/albumarr.db` (written every six
+  refuses a database from a newer schema, so keep `backup/soulseerr.db` (written every six
   hours) before an upgrade you may want to undo.
 
 ## Configuration
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `ALBUMARR_SETTING_MUSICBRAINZ_CONTACT` | yes | | An email address or a project URL. MusicBrainz requires a way to contact whoever runs an application, in the User-Agent. It is sent to MusicBrainz only. |
-| `ALBUMARR_SETTING_SOULSYNC_URL` | yes, to request anything | | SoulSync's address, as albumarr reaches it |
-| `ALBUMARR_SETTING_SOULSYNC_API_KEY` | yes, to request anything | | A SoulSync API key with the **admin** scope (Settings → SoulSync API). A read key turns requests off. |
-| `ALBUMARR_SETTING_NOTIFICATIONS_*` | no | | The ntfy settings (see Notifications) |
-| `ALBUMARR_SETTINGS_READONLY` | no | off | `true` locks the Settings page |
-| `ALBUMARR_DATA_DIR` | no | `/app/data` | Where `albumarr.db`, `backup/` and `auth/` are kept |
-| `ALBUMARR_SETTING_MUSICBRAINZ_URL` | no | public MusicBrainz | Another MusicBrainz web service (WS/2) |
-| `ALBUMARR_SETTING_METADATA_URL` | no | `https://api.lidarr.audio/api/v0.4` | Another metadata service |
-| `ALBUMARR_SETTING_COVER_URL` | no | Lidarr's image CDN | Another cover source with the Cover Art Archive's paths |
-| `ALBUMARR_SETTING_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error` |
-| `ALBUMARR_ADDR` | no | `127.0.0.1:8768` | Listen address. The image sets `:8768`. |
+| `SOULSEERR_SETTING_MUSICBRAINZ_CONTACT` | yes | | An email address or a project URL. MusicBrainz requires a way to contact whoever runs an application, in the User-Agent. It is sent to MusicBrainz only. |
+| `SOULSEERR_SETTING_SOULSYNC_URL` | yes, to request anything | | SoulSync's address, as soulseerr reaches it |
+| `SOULSEERR_SETTING_SOULSYNC_API_KEY` | yes, to request anything | | A SoulSync API key with the **admin** scope (Settings → SoulSync API). A read key turns requests off. |
+| `SOULSEERR_SETTING_NOTIFICATIONS_*` | no | | The ntfy settings (see Notifications) |
+| `SOULSEERR_SETTINGS_READONLY` | no | off | `true` locks the Settings page |
+| `SOULSEERR_DATA_DIR` | no | `/app/data` | Where `soulseerr.db`, `backup/` and `auth/` are kept |
+| `SOULSEERR_SETTING_MUSICBRAINZ_URL` | no | public MusicBrainz | Another MusicBrainz web service (WS/2) |
+| `SOULSEERR_SETTING_METADATA_URL` | no | `https://api.lidarr.audio/api/v0.4` | Another metadata service |
+| `SOULSEERR_SETTING_COVER_URL` | no | Lidarr's image CDN | Another cover source with the Cover Art Archive's paths |
+| `SOULSEERR_SETTING_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error` |
+| `SOULSEERR_ADDR` | no | `127.0.0.1:8768` | Listen address. The image sets `:8768`. |
 
-The `ALBUMARR_SETTING_LIDARR_*` variables of earlier versions are no longer used; one
+The `SOULSEERR_SETTING_LIDARR_*` variables of earlier versions are no longer used; one
 that is still set is reported in the log.
 
 ## Storage
 
-Everything albumarr keeps lives in one SQLite database, `albumarr.db` in the data
+Everything soulseerr keeps lives in one SQLite database, `soulseerr.db` in the data
 directory (pure-Go driver, `modernc.org/sqlite`): the users (approvers, SoulSync profile
 links), the request records, and the notification settings. The file is 0600 and so is
 its write-ahead log, because it holds the ntfy credentials. The schema is versioned in
-`PRAGMA user_version` and migrated at start; a database written by a newer albumarr is
+`PRAGMA user_version` and migrated at start; a database written by a newer soulseerr is
 refused.
 
-**Back up `backup/albumarr.db`, not `albumarr.db`.** albumarr writes a consistent copy
+**Back up `backup/soulseerr.db`, not `soulseerr.db`.** soulseerr writes a consistent copy
 (`VACUUM INTO`) at start and every six hours. The login's own state, `auth/`, is separate
 and is authy's.
 
 ## Login and roles
 
 The login is [authy](https://github.com/Miista/authy), the same as Reaparr: on by default.
-With no `ALBUMARR_OIDC_*` set, the first visitor creates a local account (an admin). With
+With no `SOULSEERR_OIDC_*` set, the first visitor creates a local account (an admin). With
 them set, the identity provider signs people in and **setup stays closed**;
-`ALBUMARR_LOCAL_ENABLED=true` keeps the local account as a way in when the provider is
+`SOULSEERR_LOCAL_ENABLED=true` keeps the local account as a way in when the provider is
 down. `/healthz` is open; everything else needs a sign-in. Sessions last 12 hours.
 
 | Variable | Meaning |
 |---|---|
-| `ALBUMARR_AUTH_DISABLED` | `true`: no login at all, and **everyone who can reach the port is an admin**. For loopback or a proxy that authenticates for it. |
-| `ALBUMARR_OIDC_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET`, `_BASE_URL` | Single sign-on, all four together. Redirect URI `<BASE_URL>/auth/callback`, scopes `openid profile email groups`. |
-| `ALBUMARR_LOCAL_ENABLED` | The local account is on exactly when OIDC is off, unless this says otherwise. |
-| `ALBUMARR_ROLE_ADMIN_GROUP` | The provider group whose members are **admins** |
-| `ALBUMARR_ROLE_USER_GROUP` | If set, the only way in besides the admin group. Unset: anyone the provider lets sign in is a user. |
+| `SOULSEERR_AUTH_DISABLED` | `true`: no login at all, and **everyone who can reach the port is an admin**. For loopback or a proxy that authenticates for it. |
+| `SOULSEERR_OIDC_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET`, `_BASE_URL` | Single sign-on, all four together. Redirect URI `<BASE_URL>/auth/callback`, scopes `openid profile email groups`. |
+| `SOULSEERR_LOCAL_ENABLED` | The local account is on exactly when OIDC is off, unless this says otherwise. |
+| `SOULSEERR_ROLE_ADMIN_GROUP` | The provider group whose members are **admins** |
+| `SOULSEERR_ROLE_USER_GROUP` | If set, the only way in besides the admin group. Unset: anyone the provider lets sign in is a user. |
 
 | Role | From | May |
 |---|---|---|
@@ -319,7 +319,7 @@ down. `/healthz` is open; everything else needs a sign-in. Sessions last 12 hour
 Roles are enforced on the server for every route, never by hiding buttons. Group names
 are read when someone signs in, so a change of group takes effect at their next sign-in.
 
-Every write refuses a call without an `X-Albumarr` header and any browser request marked
+Every write refuses a call without an `X-Soulseerr` header and any browser request marked
 cross-site. Everything that reaches an upstream URL is validated first: album and
 recording IDs must be lowercase UUIDs, cover sizes are 250 or 500, and a cover redirect
 may only go to `images.lidarr.audio`, `coverartarchive.org` or `archive.org`.
@@ -328,10 +328,10 @@ may only go to `images.lidarr.audio`, `coverartarchive.org` or `archive.org`.
 
 ```sh
 go test ./... -race
-ALBUMARR_DATA_DIR=/tmp/albumarr \
-ALBUMARR_SETTING_MUSICBRAINZ_CONTACT=https://example.org/you \
-ALBUMARR_SETTING_SOULSYNC_URL=http://127.0.0.1:8008 \
-ALBUMARR_SETTING_SOULSYNC_API_KEY=sk_... \
+SOULSEERR_DATA_DIR=/tmp/soulseerr \
+SOULSEERR_SETTING_MUSICBRAINZ_CONTACT=https://example.org/you \
+SOULSEERR_SETTING_SOULSYNC_URL=http://127.0.0.1:8008 \
+SOULSEERR_SETTING_SOULSYNC_API_KEY=sk_... \
 go run .          # http://127.0.0.1:8768
 ```
 
@@ -370,9 +370,9 @@ before anything is published:
 VERSION=0.0.0-local
 for arch in amd64 arm64; do
   CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
-    -ldflags "-s -w -X main.version=$VERSION" -o dist/linux/$arch/albumarr .
+    -ldflags "-s -w -X main.version=$VERSION" -o dist/linux/$arch/soulseerr .
 done
-docker build --build-arg TARGETARCH=arm64 -t albumarr:local .   # arm64, or amd64
+docker build --build-arg TARGETARCH=arm64 -t soulseerr:local .   # arm64, or amd64
 ```
 
 CI also runs `govulncheck`, and Dependabot proposes updates to the Go modules, the

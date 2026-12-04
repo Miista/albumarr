@@ -1,4 +1,4 @@
-module github.com/Miista/albumarr
+module github.com/Miista/soulseerr
 
 go 1.26.10
 

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Miista/albumarr/internal/catalog"
-	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/catalog"
+	"github.com/Miista/soulseerr/internal/soulsync"
 )
 
 const (

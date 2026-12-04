@@ -9,7 +9,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/Miista/albumarr/internal/db"
+	"github.com/Miista/soulseerr/internal/db"
 )
 
 // User is a person who has signed in.

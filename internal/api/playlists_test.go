@@ -10,10 +10,10 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"github.com/Miista/albumarr/internal/auth"
-	"github.com/Miista/albumarr/internal/requests"
-	"github.com/Miista/albumarr/internal/soulsync"
-	"github.com/Miista/albumarr/internal/users"
+	"github.com/Miista/soulseerr/internal/auth"
+	"github.com/Miista/soulseerr/internal/requests"
+	"github.com/Miista/soulseerr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/users"
 )
 
 // fakePlaylists is SoulSync having read a playlist link as the given playlist.

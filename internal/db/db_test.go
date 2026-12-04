@@ -140,11 +140,11 @@ func TestReopeningKeepsDataAndDoesNotRemigrate(t *testing.T) {
 	}
 }
 
-func TestADatabaseFromANewerAlbumarrIsRefused(t *testing.T) {
+func TestADatabaseFromANewerSoulseerrIsRefused(t *testing.T) {
 	d, dir := open(t)
 	d.Exec(`PRAGMA user_version = 999`)
 	d.Close()
-	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "newer albumarr") {
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "newer soulseerr") {
 		t.Errorf("err = %v, want a refusal", err)
 	}
 }
@@ -174,7 +174,7 @@ func TestOnlyOneNtfyRowCanExist(t *testing.T) {
 func TestBackupIsAConsistentOwnerOnlyCopy(t *testing.T) {
 	d, dir := open(t)
 	d.Exec(`UPDATE ntfy SET url = 'https://ntfy.example', token = 'k' WHERE id = 1`)
-	dest := filepath.Join(dir, "backup", "albumarr.db")
+	dest := filepath.Join(dir, "backup", "soulseerr.db")
 	if err := d.Backup(context.Background(), dest); err != nil {
 		t.Fatal(err)
 	}

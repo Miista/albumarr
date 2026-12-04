@@ -10,12 +10,12 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"github.com/Miista/albumarr/internal/auth"
-	"github.com/Miista/albumarr/internal/catalog"
-	"github.com/Miista/albumarr/internal/issues"
-	"github.com/Miista/albumarr/internal/notify"
-	"github.com/Miista/albumarr/internal/requests"
-	"github.com/Miista/albumarr/internal/users"
+	"github.com/Miista/soulseerr/internal/auth"
+	"github.com/Miista/soulseerr/internal/catalog"
+	"github.com/Miista/soulseerr/internal/issues"
+	"github.com/Miista/soulseerr/internal/notify"
+	"github.com/Miista/soulseerr/internal/requests"
+	"github.com/Miista/soulseerr/internal/users"
 )
 
 type fakeAuth struct {
@@ -271,7 +271,7 @@ func (r *rig) touched() bool {
 
 func call(r *rig, method, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req.Header.Set("X-Albumarr", "1") // the CSRF guard is not what is under test here
+	req.Header.Set("X-Soulseerr", "1") // the CSRF guard is not what is under test here
 	rec := httptest.NewRecorder()
 	r.mux.ServeHTTP(rec, req)
 	return rec
@@ -400,9 +400,9 @@ func TestApproverEndpointAnswersWithTheUpdatedList(t *testing.T) {
 
 func TestAFailedUsersReadIsA500NotAnEmptyList(t *testing.T) {
 	rg := newRig(adminAuth())
-	rg.users.listErr = errors.New("database is locked: /app/data/albumarr.db")
+	rg.users.listErr = errors.New("database is locked: /app/data/soulseerr.db")
 	rec := call(rg, "GET", "/api/users", "")
-	if rec.Code != 500 || strings.Contains(rec.Body.String(), "albumarr.db") {
+	if rec.Code != 500 || strings.Contains(rec.Body.String(), "soulseerr.db") {
 		t.Errorf("%d %s: an outage must not read as 'nobody has signed in', nor leak a path", rec.Code, rec.Body)
 	}
 }

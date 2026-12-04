@@ -7,8 +7,8 @@ import (
 
 func TestEnvVarNames(t *testing.T) {
 	for key, want := range map[string]string{
-		"ntfy.url":   "ALBUMARR_SETTING_NTFY_URL",
-		"ntfy.topic": "ALBUMARR_SETTING_NTFY_TOPIC",
+		"ntfy.url":   "SOULSEERR_SETTING_NTFY_URL",
+		"ntfy.topic": "SOULSEERR_SETTING_NTFY_TOPIC",
 	} {
 		if got := EnvVar(key); got != want {
 			t.Errorf("EnvVar(%q) = %q, want %q", key, got, want)
@@ -20,7 +20,7 @@ func TestReadOnlyOnlyForClearlyTrueValues(t *testing.T) {
 	for v, want := range map[string]bool{"true": true, "1": true, "TRUE": true, "false": false, "0": false, "": false, "yes please": false, "maybe": false} {
 		t.Setenv(readOnlyEnv, v)
 		if got := ReadOnly(); got != want {
-			t.Errorf("ALBUMARR_SETTINGS_READONLY=%q -> %v, want %v", v, got, want)
+			t.Errorf("SOULSEERR_SETTINGS_READONLY=%q -> %v, want %v", v, got, want)
 		}
 	}
 }

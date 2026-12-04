@@ -7,7 +7,7 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"github.com/Miista/albumarr/internal/requests"
+	"github.com/Miista/soulseerr/internal/requests"
 )
 
 const queueSize = 128

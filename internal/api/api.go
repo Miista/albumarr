@@ -1,4 +1,4 @@
-// Package api implements albumarr's HTTP handlers: album search, one album's
+// Package api implements soulseerr's HTTP handlers: album search, one album's
 // detail, requesting, settings, users, the cover-art proxy, and a health probe.
 // Signing in is authy's, wrapped around the whole server in main.go; what a
 // signed-in person may do is decided here, per route, from their role (see
@@ -18,16 +18,16 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"github.com/Miista/albumarr/internal/auth"
-	"github.com/Miista/albumarr/internal/catalog"
-	"github.com/Miista/albumarr/internal/coverart"
-	"github.com/Miista/albumarr/internal/httplog"
-	"github.com/Miista/albumarr/internal/issues"
-	"github.com/Miista/albumarr/internal/notify"
-	"github.com/Miista/albumarr/internal/requests"
-	"github.com/Miista/albumarr/internal/settings"
-	"github.com/Miista/albumarr/internal/soulsync"
-	"github.com/Miista/albumarr/internal/users"
+	"github.com/Miista/soulseerr/internal/auth"
+	"github.com/Miista/soulseerr/internal/catalog"
+	"github.com/Miista/soulseerr/internal/coverart"
+	"github.com/Miista/soulseerr/internal/httplog"
+	"github.com/Miista/soulseerr/internal/issues"
+	"github.com/Miista/soulseerr/internal/notify"
+	"github.com/Miista/soulseerr/internal/requests"
+	"github.com/Miista/soulseerr/internal/settings"
+	"github.com/Miista/soulseerr/internal/soulsync"
+	"github.com/Miista/soulseerr/internal/users"
 )
 
 const (
@@ -464,14 +464,14 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeGuard refuses a write that a browser sent on behalf of another site.
-// albumarr has no login, so anything that can reach the port can write; what
+// soulseerr has no login, so anything that can reach the port can write; what
 // this prevents is a web page you merely visit making your browser do it. A
 // custom header cannot be sent cross-origin without a CORS preflight, which
 // this server never grants, and Sec-Fetch-Site says outright where a modern
 // browser's request came from.
 func writeGuard(w http.ResponseWriter, r *http.Request) bool {
-	if r.Header.Get("X-Albumarr") != "1" {
-		http.Error(w, "missing X-Albumarr header", http.StatusForbidden)
+	if r.Header.Get("X-Soulseerr") != "1" {
+		http.Error(w, "missing X-Soulseerr header", http.StatusForbidden)
 		return false
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
