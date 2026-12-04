@@ -21,7 +21,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/Miista/albumarr/internal/issues"
 )
 
 // Sources a link can come from: the names SoulSync's own link detection gives them
@@ -53,7 +56,18 @@ var (
 	ErrBusy = errors.New("soulsync: a playlist pipeline is already running")
 	// ErrUnavailable means SoulSync could not be reached or answered with a fault.
 	ErrUnavailable = errors.New("soulsync: unavailable")
+	// ErrReadOnlyKey means the API key is a read key. albumarr writes (it saves
+	// playlists, for other people's profiles), and only an admin key may.
+	ErrReadOnlyKey = errors.New("soulsync: the API key is read-only, albumarr needs an admin key")
+	// ErrKeyRejected means SoulSync did not accept the key at all. It is also
+	// ErrUnavailable: to whoever asked, SoulSync cannot be used.
+	ErrKeyRejected = errors.New("soulsync: the API key was refused")
 )
+
+// insufficientScope is the code SoulSync answers a read key with, on any route it
+// may not use (api/auth.py enforce_read_key_scope). It runs before every other
+// gate, so it says what the key is whatever else is set.
+const insufficientScope = "INSUFFICIENT_SCOPE"
 
 // RejectedError is SoulSync turning a link down, in its own words, which are meant
 // for the person who pasted it.
@@ -117,6 +131,10 @@ type Client struct {
 	base string
 	key  string
 	http *http.Client
+	// readOnly is set when SoulSync said the key is a read key. It turns
+	// playlists off until a check finds an admin key (only a restart can bring
+	// a new key, but a check costs nothing and SoulSync is the judge).
+	readOnly atomic.Bool
 }
 
 // New returns a client for SoulSync at base, with an API key from SoulSync's
@@ -126,8 +144,58 @@ func New(base, key string) *Client {
 	return &Client{base: strings.TrimRight(strings.TrimSpace(base), "/"), key: strings.TrimSpace(key), http: &http.Client{}}
 }
 
-// Enabled reports whether a SoulSync is configured.
-func (c *Client) Enabled() bool { return c != nil && c.base != "" && c.key != "" }
+// Enabled reports whether a SoulSync is configured with a key that may write:
+// not known to be a read key.
+func (c *Client) Enabled() bool { return c.configured() && !c.readOnly.Load() }
+
+func (c *Client) configured() bool { return c != nil && c.base != "" && c.key != "" }
+
+// Check asks SoulSync whether the key is an admin key, with a route only an admin
+// key may use: nil for an admin key, ErrReadOnlyKey for a read key, and
+// ErrUnavailable for a wrong key or a SoulSync that cannot be reached. A read key
+// turns playlists off; an admin key turns them back on.
+func (c *Client) Check(ctx context.Context) error {
+	if !c.configured() {
+		return ErrNotConfigured
+	}
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	err := c.call(ctx, http.MethodGet, "/api/profiles", nil, nil)
+	if err == nil {
+		c.readOnly.Store(false)
+	}
+	return err
+}
+
+// Issues is what is wrong with SoulSync, for the Issues page. Without a SoulSync
+// configured there is nothing: playlists are simply not offered.
+func (c *Client) Issues(ctx context.Context) []issues.Issue {
+	if !c.configured() {
+		return nil
+	}
+	switch err := c.Check(ctx); {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrReadOnlyKey):
+		return []issues.Issue{{
+			ID: "soulsync-key-read-only", Severity: issues.Error, Title: "SoulSync's API key is read-only",
+			Detail: "albumarr saves playlists in SoulSync for the person who asked, and a read key may not. Playlist requests are off.",
+			Fix:    "In SoulSync, create an API key with the admin scope (Settings → SoulSync API), put it in ALBUMARR_SETTING_SOULSYNC_API_KEY and restart albumarr.",
+		}}
+	case errors.Is(err, ErrKeyRejected):
+		return []issues.Issue{{
+			ID: "soulsync-key-rejected", Severity: issues.Error, Title: "SoulSync rejected the API key",
+			Detail: "albumarr reached SoulSync, but it did not accept the key, so playlist requests cannot be approved.",
+			Fix:    "Create an admin API key in SoulSync (Settings → SoulSync API), put it in ALBUMARR_SETTING_SOULSYNC_API_KEY and restart albumarr.",
+		}}
+	default:
+		return []issues.Issue{{
+			ID: "soulsync-unreachable", Severity: issues.Error, Title: "SoulSync cannot be reached",
+			Detail: "albumarr could not get an answer from SoulSync. It may be down or restarting, or the address may be wrong. Playlist requests cannot be approved meanwhile.",
+			Fix:    "Check that SoulSync is running and that ALBUMARR_SETTING_SOULSYNC_URL is right, then check again.",
+		}}
+	}
+}
 
 var deezerID = regexp.MustCompile(`^\d{1,20}$`)
 
@@ -193,13 +261,54 @@ func (c *Client) Resolve(ctx context.Context, source, link, id string) (Playlist
 	return p, nil
 }
 
-// Add saves the playlist in SoulSync and starts its pipeline once (refresh, match,
-// sync, download what is missing), and returns the mirror's ID. A pipeline that
-// could not be started (another is running) is ErrBusy with the ID: the playlist
-// is in SoulSync, it only waits for the next run.
-func (c *Client) Add(ctx context.Context, p Playlist) (string, error) {
+// Profile is a SoulSync profile someone's playlists can be made in.
+type Profile struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// Profiles lists SoulSync's profiles that can hold a playlist: not the guest, not
+// a turned-off one. SoulSync does not say which identity-provider account a
+// profile is linked to, so the caller matches people to profiles another way.
+func (c *Client) Profiles(ctx context.Context) ([]Profile, error) {
+	if !c.configured() {
+		return nil, ErrNotConfigured
+	}
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	var out struct {
+		Profiles []struct {
+			ID       json.Number `json:"id"`
+			Name     string      `json:"name"`
+			Disabled bool        `json:"disabled"`
+			IsGuest  bool        `json:"is_guest"`
+		} `json:"profiles"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/api/profiles", nil, &out); err != nil {
+		return nil, err
+	}
+	list := []Profile{}
+	for _, p := range out.Profiles {
+		id, err := p.ID.Int64()
+		if err != nil || id <= 0 || p.Disabled || p.IsGuest {
+			continue
+		}
+		list = append(list, Profile{ID: id, Name: strings.TrimSpace(p.Name)})
+	}
+	return list, nil
+}
+
+// Add saves the playlist in SoulSync as profile's, starts its pipeline once
+// (refresh, match, sync, download what is missing), and returns the mirror's ID.
+// The pipeline then syncs it as that profile, to their media-server login. A
+// pipeline that could not be started (another is running) is ErrBusy with the
+// ID: the playlist is in SoulSync, it only waits for the next run.
+func (c *Client) Add(ctx context.Context, p Playlist, profile int64) (string, error) {
 	if !c.Enabled() {
 		return "", ErrNotConfigured
+	}
+	if profile <= 0 {
+		return "", fmt.Errorf("soulsync: a playlist needs a profile to belong to")
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
@@ -216,6 +325,9 @@ func (c *Client) Add(ctx context.Context, p Playlist) (string, error) {
 		"description":        p.URL,
 		"owner":              p.Owner,
 		"image_url":          p.Image,
+		// SoulSync makes the mirror for this profile when the key is an admin key;
+		// left out it would be the key's own, profile 1 (Nezreka/SoulSync#2379).
+		"profile_id": profile,
 	}
 	var saved struct {
 		PlaylistID json.Number `json:"playlist_id"`
@@ -285,23 +397,22 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	var msg struct {
-		Error   string `json:"error"`
-		Success *bool  `json:"success"`
-	}
-	_ = json.Unmarshal(data, &msg)
+	msg := readError(data)
 	switch {
 	case res.StatusCode == http.StatusConflict:
 		return ErrBusy
+	case res.StatusCode == http.StatusForbidden && msg.Code == insufficientScope:
+		c.readOnly.Store(true)
+		return ErrReadOnlyKey
 	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("%w: SoulSync refused the API key (%d)", ErrUnavailable, res.StatusCode)
-	case res.StatusCode >= 400 && res.StatusCode < 500 && msg.Error != "":
-		return &RejectedError{Message: msg.Error}
+		return fmt.Errorf("%w: %w (%d)", ErrUnavailable, ErrKeyRejected, res.StatusCode)
+	case res.StatusCode >= 400 && res.StatusCode < 500 && msg.Message != "":
+		return &RejectedError{Message: msg.Message}
 	case res.StatusCode >= 300:
 		return fmt.Errorf("%w: %s %s answered %d", ErrUnavailable, method, path, res.StatusCode)
-	case msg.Success != nil && !*msg.Success:
+	case msg.Failed:
 		// The mirror route answers a refusal it considers the caller's with success:false.
-		return &RejectedError{Message: firstOf(msg.Error, "SoulSync did not accept it")}
+		return &RejectedError{Message: firstOf(msg.Message, "SoulSync did not accept it")}
 	}
 	if out == nil {
 		return nil
@@ -312,6 +423,38 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 		return fmt.Errorf("%w: unreadable answer from %s", ErrUnavailable, path)
 	}
 	return nil
+}
+
+// answerError is what an answer says went wrong.
+type answerError struct {
+	Code    string // the /api/v1 envelope's code, e.g. INSUFFICIENT_SCOPE
+	Message string
+	Failed  bool // success: false
+}
+
+// readError reads both shapes SoulSync answers errors in: the web UI routes'
+// {"error": "text"} and the API envelope's {"error": {"code", "message"}}.
+func readError(data []byte) answerError {
+	var raw struct {
+		Error   json.RawMessage `json:"error"`
+		Success *bool           `json:"success"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return answerError{}
+	}
+	out := answerError{Failed: raw.Success != nil && !*raw.Success}
+	var text string
+	var env struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	switch {
+	case json.Unmarshal(raw.Error, &text) == nil:
+		out.Message = text
+	case json.Unmarshal(raw.Error, &env) == nil:
+		out.Code, out.Message = env.Code, env.Message
+	}
+	return out
 }
 
 // redact drops the address from a transport error: the log is no place for it.

@@ -41,6 +41,19 @@ type fakeUsers struct {
 }
 
 func (f *fakeUsers) List() ([]users.User, error) { f.reads++; return f.list, f.listErr }
+func (f *fakeUsers) SetSoulSyncProfile(sub string, id *int64) error {
+	f.calls++
+	if f.err != nil {
+		return f.err
+	}
+	for i := range f.list {
+		if f.list[i].Sub == sub {
+			f.list[i].SoulSyncProfile = id
+			return nil
+		}
+	}
+	return users.ErrNotFound
+}
 func (f *fakeUsers) SetApprover(sub string, a bool) error {
 	f.calls++
 	if f.err != nil {
@@ -227,6 +240,8 @@ var routes = []struct {
 	{"GET", "/api/issues?fresh=1", "", auth.Admin},
 	{"GET", "/api/users", "", auth.Admin},
 	{"POST", "/api/users/approver", `{"sub":"sub-user","approver":true}`, auth.Admin},
+	{"POST", "/api/users/soulsync-profile", `{"sub":"sub-user","profile":2}`, auth.Admin},
+	{"GET", "/api/soulsync/profiles", "", auth.Admin},
 }
 
 type rig struct {

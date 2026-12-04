@@ -459,12 +459,17 @@
             <div class="user-name">{{ u.name }}<span class="tag" v-if="u.local">local</span></div>
             <div class="user-sub">{{ u.email || u.sub }} · last seen {{ ago(u.last_seen) }}</div>
           </div>
+          <select class="input plain user-soul" v-if="soulProfiles.enabled" :value="u.soulsync_profile == null ? '' : String(u.soulsync_profile)" :disabled="userBusy[u.sub]" @change="setSoulProfile(u, $event.target.value)" :aria-label="'SoulSync profile: ' + u.name">
+            <option value="">{{ soulProfiles.matches[u.sub] ? 'By name: ' + soulProfileName(soulProfiles.matches[u.sub]) : 'Not linked' }}</option>
+            <option v-for="p in soulProfiles.profiles" :key="p.id" :value="String(p.id)">{{ p.name }}</option>
+          </select>
           <label class="toggle">
             <input type="checkbox" :checked="u.approver" :disabled="userBusy[u.sub]" @change="setApprover(u, $event.target.checked)" :aria-label="'Approver: ' + u.name">
             <span>Approver</span>
           </label>
         </li>
       </ul>
+      <p class="note-text" v-if="soulProfiles.enabled && users.length">The SoulSync profile is whose playlists a person's requests become. "By name" means the profile with the same name, which is linked for good at their first approved playlist. Someone with no profile has their playlist requests wait until you link one.</p>
     </section>
   </main>
 

@@ -143,6 +143,8 @@ function App() {
     usersLoaded: false,
     usersError: '',
     userBusy: {},
+    // SoulSync profiles a person's playlists can be made in (GET /api/soulsync/profiles)
+    soulProfiles: { enabled: false, profiles: [], matches: {} },
     cfg: null, // GET /api/settings (admins)
     cfgError: '',
     form: { url: '', api_key: '', root_folder: '', quality_profile_id: 0, web_url: '' },
@@ -1502,6 +1504,44 @@ function App() {
         this.usersLoaded = true;
       } catch (e) {
         this.usersError = e.message;
+      }
+      this.loadSoulProfiles();
+    },
+
+    // loadSoulProfiles reads SoulSync's profiles, and which one each unlinked
+    // person's name matches. Without SoulSync the column is simply not shown.
+    async loadSoulProfiles() {
+      try {
+        const res = await api('/api/soulsync/profiles', { cache: 'no-store' });
+        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+        this.soulProfiles = await res.json();
+      } catch (e) {
+        this.soulProfiles = { enabled: false, profiles: [], matches: {} };
+        this.usersError = 'Could not read the SoulSync profiles: ' + e.message;
+      }
+    },
+
+    // soulProfileName is a profile's name by ID, for the "matched by name" option.
+    soulProfileName(id) {
+      const p = this.soulProfiles.profiles.find((x) => x.id === id);
+      return p ? p.name : '#' + id;
+    },
+
+    // setSoulProfile links a person to a SoulSync profile at once, like the
+    // approver checkbox; the empty choice unlinks them (matched by name again).
+    async setSoulProfile(u, value) {
+      if (this.userBusy[u.sub]) return;
+      this.userBusy[u.sub] = true;
+      this.usersError = '';
+      try {
+        const profile = value === '' ? null : Number(value);
+        this.users = (await this.send('/api/users/soulsync-profile', { sub: u.sub, profile })).users;
+        await this.loadSoulProfiles(); // the name matches change with the links
+      } catch (e) {
+        this.usersError = e.message;
+        await this.loadUsers();
+      } finally {
+        this.userBusy[u.sub] = false;
       }
     },
 

@@ -74,6 +74,7 @@ type Authenticator interface {
 type Users interface {
 	List() ([]users.User, error)
 	SetApprover(sub string, approver bool) error
+	SetSoulSyncProfile(sub string, profile *int64) error
 }
 
 // Issues is what is wrong, as the Issues page shows it. Fresh runs the checks
@@ -112,6 +113,8 @@ type Playlists interface {
 	ResolvePlaylist(ctx context.Context, p auth.Principal, source, link, id string) (soulsync.Playlist, error)
 	PendingPlaylist(pl soulsync.Playlist) (requests.Record, bool, error)
 	SubmitPlaylist(ctx context.Context, p auth.Principal, source, link, id string) (requests.Outcome, error)
+	// SoulSyncProfiles lists the profiles a person can be linked to.
+	SoulSyncProfiles(ctx context.Context) ([]soulsync.Profile, error)
 }
 
 // Progress says where albums stand in Lidarr, to show on the requests lists.
@@ -233,6 +236,8 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/me/notifications/test", s.guard(auth.User, s.handleTestMyNotifications))
 	mux.HandleFunc("GET /api/users", s.guard(auth.Admin, s.handleUsers))
 	mux.HandleFunc("POST /api/users/approver", s.guard(auth.Admin, s.handleSetApprover))
+	mux.HandleFunc("POST /api/users/soulsync-profile", s.guard(auth.Admin, s.handleSetSoulSyncProfile))
+	mux.HandleFunc("GET /api/soulsync/profiles", s.guard(auth.Admin, s.handleSoulSyncProfiles))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
@@ -940,6 +945,75 @@ func (s *Server) handleSetApprover(w http.ResponseWriter, r *http.Request) {
 	s.log.Info().Str("by", who(r).Sub).Str("user", body.Sub).Bool("approver", *body.Approver).
 		Msg(fmt.Sprintf("%s set approver=%v for %s", who(r).Name, *body.Approver, body.Sub))
 	s.handleUsers(w, r)
+}
+
+// handleSetSoulSyncProfile links a person to the SoulSync profile their playlists
+// are made in, or unlinks them (profile null), after which the next approval
+// matches them by name again. The ID is not checked against SoulSync here: the
+// list the page offers comes from SoulSync, and SoulSync refuses an unknown one.
+func (s *Server) handleSetSoulSyncProfile(w http.ResponseWriter, r *http.Request) {
+	if !writeGuard(w, r) {
+		return
+	}
+	var body struct {
+		Sub     string `json:"sub"`
+		Profile *int64 `json:"profile"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if body.Sub == "" || (body.Profile != nil && *body.Profile <= 0) {
+		http.Error(w, "sub is required, and profile is a positive number or null", http.StatusBadRequest)
+		return
+	}
+	switch err := s.users.SetSoulSyncProfile(body.Sub, body.Profile); {
+	case errors.Is(err, users.ErrNotFound):
+		http.Error(w, "No such user", http.StatusNotFound)
+		return
+	case err != nil:
+		s.log.Error().Err(err).Msg("could not save a SoulSync profile link")
+		http.Error(w, "Could not save the change", http.StatusInternalServerError)
+		return
+	}
+	linked := "none"
+	if body.Profile != nil {
+		linked = fmt.Sprint(*body.Profile)
+	}
+	s.log.Info().Str("by", who(r).Sub).Str("user", body.Sub).Str("soulsync_profile", linked).
+		Msg(fmt.Sprintf("%s linked %s to SoulSync profile %s", who(r).Name, body.Sub, linked))
+	s.handleUsers(w, r)
+}
+
+// handleSoulSyncProfiles lists SoulSync's profiles, for linking people to them,
+// with the one each unlinked person's name matches (what the next approval would
+// pick). Without SoulSync the list is empty and enabled is false.
+func (s *Server) handleSoulSyncProfiles(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	list, err := s.users.List()
+	if err != nil {
+		s.log.Error().Err(err).Msg("could not read the users list")
+		http.Error(w, "Could not read the users", http.StatusInternalServerError)
+		return
+	}
+	if s.lists == nil || !s.lists.PlaylistsEnabled() {
+		writeJSON(w, map[string]any{"enabled": false, "profiles": []soulsync.Profile{}, "matches": map[string]int64{}})
+		return
+	}
+	profiles, err := s.lists.SoulSyncProfiles(r.Context())
+	if err != nil {
+		s.requestFailed(w, r, err, "listing SoulSync profiles")
+		return
+	}
+	matches := map[string]int64{}
+	for _, u := range list {
+		if u.SoulSyncProfile != nil {
+			continue
+		}
+		if id, ok := requests.MatchProfile(profiles, u.Name); ok {
+			matches[u.Sub] = id
+		}
+	}
+	writeJSON(w, map[string]any{"enabled": true, "profiles": profiles, "matches": matches})
 }
 
 func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {

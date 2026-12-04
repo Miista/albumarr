@@ -85,7 +85,13 @@ func (s *Server) handlePlaylistRequest(w http.ResponseWriter, r *http.Request) {
 // words for a link it turned down are meant for whoever pasted it, so they are shown.
 func (s *Server) playlistFailed(w http.ResponseWriter, r *http.Request, err error, what string) bool {
 	var rejected *soulsync.RejectedError
+	var noProfile *requests.NoProfileError
 	switch {
+	case errors.As(err, &noProfile):
+		// Only approvers get here (a plain user's request just waits), and what to
+		// do about it is theirs or an admin's to do, so it is said in full.
+		s.log.Info().Msg(fmt.Sprintf("%s: %s", what, noProfile))
+		http.Error(w, noProfile.Error(), http.StatusConflict)
 	case errors.Is(err, soulsync.ErrBadLink):
 		http.Error(w, "That link is not one albumarr can read. Paste a playlist link from Spotify, Apple Music, Deezer or YouTube.", http.StatusBadRequest)
 	case errors.Is(err, soulsync.ErrNotPlaylist):
@@ -93,6 +99,9 @@ func (s *Server) playlistFailed(w http.ResponseWriter, r *http.Request, err erro
 	case errors.As(err, &rejected):
 		s.log.Info().Msg(fmt.Sprintf("%s: %s", what, rejected))
 		http.Error(w, rejected.Message, http.StatusUnprocessableEntity)
+	case errors.Is(err, soulsync.ErrReadOnlyKey):
+		s.log.Error().Msg(what + ": SoulSync's API key is read-only, playlist requests are off")
+		http.Error(w, "Playlist requests are not fully set up, so nothing was sent. An admin can see what under Issues.", http.StatusBadGateway)
 	case errors.Is(err, soulsync.ErrNotConfigured):
 		http.Error(w, "Playlist requests are not enabled", http.StatusForbidden)
 	case errors.Is(err, soulsync.ErrUnavailable), errors.Is(err, soulsync.ErrBusy):

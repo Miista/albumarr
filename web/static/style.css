@@ -427,6 +427,13 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 .req-row > .status-pill { flex: none; position: static; }
 .user-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
 .user-text { flex: 1; min-width: 0; }
+/* .input.plain outranks select.input's room for the arrow, so it is given back here */
+select.input.user-soul { width: auto; min-width: 150px; max-width: 220px; flex: none; padding: 8px 34px 8px 12px; font-size: 13px; text-overflow: ellipsis; }
+@media (max-width: 640px) {
+  .user-row { flex-wrap: wrap; }
+  .user-row .user-text { flex-basis: 100%; }
+  select.input.user-soul { flex: 1; max-width: none; }
+}
 .user-name { font-size: 14px; font-weight: 600; display: flex; gap: 8px; align-items: center; overflow-wrap: anywhere; }
 .user-sub { font-size: 12px; color: var(--faint); overflow-wrap: anywhere; }
 .toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); cursor: pointer; }

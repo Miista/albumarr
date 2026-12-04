@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Miista/albumarr/internal/issues"
 )
 
 // fake is a SoulSync that answers the routes albumarr uses with what SoulSync
@@ -23,7 +25,22 @@ type fake struct {
 }
 
 func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer sk_test" {
+	switch r.Header.Get("Authorization") {
+	case "Bearer sk_test": // an admin key
+	case "Bearer sk_read":
+		// A read key, refused before anything else outside GET /api/v1/ (api/auth.py
+		// enforce_read_key_scope, api_error's envelope).
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"success": false, "data": null, "error": {"code": "INSUFFICIENT_SCOPE",
+			"message": "This API key is read-only. It can fetch library and status data but cannot change anything or read settings, keys or profiles."}, "pagination": null}`))
+		return
+	case "Bearer sk_revoked":
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"success": false, "data": null, "error": {"code": "INVALID_KEY", "message": "Invalid API key."}, "pagination": null}`))
+		return
+	default:
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -63,6 +80,15 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/mirrored-playlists/42":
 		b, _ := json.Marshal(map[string]any{"id": 42, "status_counts": f.counts})
 		_, _ = w.Write(b)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/profiles":
+		// An admin's view (core/permissions.py profile_view_for): every field but
+		// no linked identity. The guest and a turned-off profile are listed too.
+		_, _ = w.Write([]byte(`{"success": true, "profiles": [
+			{"id": 1, "name": "Alice", "is_admin": true, "disabled": false, "is_guest": false, "signin": "oidc"},
+			{"id": 2, "name": " bob ", "is_admin": false, "disabled": false, "is_guest": false, "signin": "oidc"},
+			{"id": 3, "name": "Guest", "is_admin": false, "disabled": false, "is_guest": true, "signin": "picker"},
+			{"id": 4, "name": "Old", "is_admin": false, "disabled": true, "is_guest": false, "signin": "password"}
+		]}`))
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
@@ -130,11 +156,14 @@ func TestResolveRefusesAlbums(t *testing.T) {
 func TestAddMirrorsLikeSoulSyncsUIAndStartsThePipeline(t *testing.T) {
 	c, f := rig(t)
 	p, _ := c.Resolve(context.Background(), SpotifyPublic, "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "")
-	id, err := c.Add(context.Background(), p)
+	id, err := c.Add(context.Background(), p, 2)
 	if err != nil || id != "42" {
 		t.Fatalf("id %q, err %v", id, err)
 	}
 	m := f.mirrored
+	if m["profile_id"] != float64(2) {
+		t.Errorf("the mirror must be made for profile 2, body said %v", m["profile_id"])
+	}
 	if m["source"] != "spotify_public" || m["source_playlist_id"] != "a1b2c3d4e5f6" || m["name"] != "Today's Top Hits" ||
 		m["owner"] != "Spotify" || m["description"] != "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" {
 		t.Errorf("mirror body = %v", m)
@@ -150,9 +179,31 @@ func TestAddMirrorsLikeSoulSyncsUIAndStartsThePipeline(t *testing.T) {
 func TestAddWhileAPipelineRunsIsBusyButSaved(t *testing.T) {
 	c, f := rig(t)
 	f.busy = true
-	id, err := c.Add(context.Background(), Playlist{Source: SpotifyPublic, Key: "k", Name: "n"})
+	id, err := c.Add(context.Background(), Playlist{Source: SpotifyPublic, Key: "k", Name: "n"}, 1)
 	if !errors.Is(err, ErrBusy) || id != "42" {
 		t.Errorf("id %q, err %v", id, err)
+	}
+}
+
+func TestAddNeedsAProfile(t *testing.T) {
+	c, f := rig(t)
+	if _, err := c.Add(context.Background(), Playlist{Source: SpotifyPublic, Key: "k", Name: "n"}, 0); err == nil {
+		t.Error("a playlist without a profile would land on the key's own profile")
+	}
+	if f.mirrored != nil {
+		t.Error("nothing should reach SoulSync")
+	}
+}
+
+func TestProfilesLeavesOutTheGuestAndTurnedOffOnes(t *testing.T) {
+	c, _ := rig(t)
+	got, err := c.Profiles(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Profile{{ID: 1, Name: "Alice"}, {ID: 2, Name: "bob"}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 
@@ -186,6 +237,76 @@ func TestAWrongKeyIsUnavailableNotRejected(t *testing.T) {
 	if _, err := c.Status(context.Background(), "42"); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("err = %v", err)
 	}
+}
+
+func TestAnAdminKeyPassesTheCheck(t *testing.T) {
+	c, _ := rig(t)
+	if err := c.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Enabled() || len(c.Issues(context.Background())) != 0 {
+		t.Error("an admin key is all albumarr needs")
+	}
+}
+
+func TestAReadKeyTurnsPlaylistsOff(t *testing.T) {
+	c, _ := rig(t)
+	c.key = "sk_read"
+	if err := c.Check(context.Background()); !errors.Is(err, ErrReadOnlyKey) {
+		t.Fatalf("err = %v", err)
+	}
+	if c.Enabled() {
+		t.Error("playlists must be off with a read key")
+	}
+	if ids := issueIDs(c.Issues(context.Background())); len(ids) != 1 || ids[0] != "soulsync-key-read-only" {
+		t.Errorf("issues = %v", ids)
+	}
+	// Found out on an approval instead of a check, it is the same.
+	c2, _ := rig(t)
+	c2.key = "sk_read"
+	if _, err := c2.Add(context.Background(), Playlist{Source: SpotifyPublic, Key: "k", Name: "n"}, 1); !errors.Is(err, ErrReadOnlyKey) || c2.Enabled() {
+		t.Errorf("add: err = %v, enabled = %v", err, c2.Enabled())
+	}
+	// An admin key found later turns them back on.
+	c.key = "sk_test"
+	if err := c.Check(context.Background()); err != nil || !c.Enabled() {
+		t.Errorf("after an admin key: err = %v, enabled = %v", err, c.Enabled())
+	}
+}
+
+func TestARefusedKeyIsAnIssueButNotReadOnly(t *testing.T) {
+	for _, key := range []string{"sk_revoked", "sk_wrong"} {
+		c, _ := rig(t)
+		c.key = key
+		err := c.Check(context.Background())
+		if !errors.Is(err, ErrKeyRejected) || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrReadOnlyKey) {
+			t.Errorf("%s: err = %v", key, err)
+		}
+		if ids := issueIDs(c.Issues(context.Background())); len(ids) != 1 || ids[0] != "soulsync-key-rejected" {
+			t.Errorf("%s: issues = %v", key, ids)
+		}
+	}
+}
+
+func TestAnUnreachableSoulSyncIsAnIssue(t *testing.T) {
+	c := New("http://127.0.0.1:1", "sk_test")
+	if ids := issueIDs(c.Issues(context.Background())); len(ids) != 1 || ids[0] != "soulsync-unreachable" {
+		t.Errorf("issues = %v", ids)
+	}
+	if !c.Enabled() {
+		t.Error("a SoulSync that is down says nothing about the key")
+	}
+	if New("", "").Issues(context.Background()) != nil {
+		t.Error("no SoulSync configured is not an issue")
+	}
+}
+
+func issueIDs(list []issues.Issue) []string {
+	ids := []string{}
+	for _, i := range list {
+		ids = append(ids, i.ID)
+	}
+	return ids
 }
 
 func TestNotConfigured(t *testing.T) {

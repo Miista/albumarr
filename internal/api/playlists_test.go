@@ -12,10 +12,18 @@ import (
 	"github.com/Miista/albumarr/internal/auth"
 	"github.com/Miista/albumarr/internal/requests"
 	"github.com/Miista/albumarr/internal/soulsync"
+	"github.com/Miista/albumarr/internal/users"
 )
 
 // fakePlaylists is SoulSync having read a playlist link as the given playlist.
-type fakePlaylists struct{ pl soulsync.Playlist }
+type fakePlaylists struct {
+	pl       soulsync.Playlist
+	profiles []soulsync.Profile
+}
+
+func (f *fakePlaylists) SoulSyncProfiles(context.Context) ([]soulsync.Profile, error) {
+	return f.profiles, nil
+}
 
 func (f *fakePlaylists) PlaylistsEnabled() bool { return true }
 
@@ -29,6 +37,60 @@ func (f *fakePlaylists) PendingPlaylist(soulsync.Playlist) (requests.Record, boo
 
 func (f *fakePlaylists) SubmitPlaylist(context.Context, auth.Principal, string, string, string) (requests.Outcome, error) {
 	return requests.Outcome{}, nil
+}
+
+func TestLinkingAPersonToASoulSyncProfile(t *testing.T) {
+	two := int64(2)
+	u := &fakeUsers{list: []users.User{
+		{Sub: "sub-s", Name: "Søren"},
+		{Sub: "sub-c", Name: "cindy"},
+		{Sub: "sub-k", Name: "Kim", SoulSyncProfile: &two},
+	}}
+	pl := &fakePlaylists{profiles: []soulsync.Profile{{ID: 1, Name: "søren"}, {ID: 2, Name: "Cindy"}}}
+	mux := http.NewServeMux()
+	New(&fakeCatalog{}, &fakeCovers{}, &fakeSettings{}, adminAuth(), u, &fakeRequests{}, &fakeIssues{}, zerolog.Nop()).
+		Playlists(pl).Routes(mux)
+
+	// The list says which profile each unlinked person's name would pick; Kim is
+	// linked already, so no guess is offered for him.
+	rec := get(mux, "/api/soulsync/profiles")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("profiles: %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Enabled  bool               `json:"enabled"`
+		Profiles []soulsync.Profile `json:"profiles"`
+		Matches  map[string]int64   `json:"matches"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Enabled || len(out.Profiles) != 2 || out.Matches["sub-s"] != 1 || out.Matches["sub-c"] != 2 || len(out.Matches) != 2 {
+		t.Errorf("got %+v", out)
+	}
+
+	// Linking answers with the users list as stored, and null unlinks.
+	rec = postBody(mux, "/api/users/soulsync-profile", `{"sub":"sub-s","profile":1}`, guard)
+	if rec.Code != http.StatusOK || u.list[0].SoulSyncProfile == nil || *u.list[0].SoulSyncProfile != 1 {
+		t.Fatalf("link: %d %s", rec.Code, rec.Body)
+	}
+	rec = postBody(mux, "/api/users/soulsync-profile", `{"sub":"sub-s","profile":null}`, guard)
+	if rec.Code != http.StatusOK || u.list[0].SoulSyncProfile != nil {
+		t.Fatalf("unlink: %d %s", rec.Code, rec.Body)
+	}
+	for name, body := range map[string]string{
+		"no sub":       `{"profile":1}`,
+		"zero":         `{"sub":"sub-s","profile":0}`,
+		"negative":     `{"sub":"sub-s","profile":-3}`,
+		"not a number": `{"sub":"sub-s","profile":"1"}`,
+	} {
+		if rec := postBody(mux, "/api/users/soulsync-profile", body, guard); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", name, rec.Code)
+		}
+	}
+	if rec := postBody(mux, "/api/users/soulsync-profile", `{"sub":"nobody","profile":1}`, guard); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown user: %d, want 404", rec.Code)
+	}
 }
 
 func TestPlaylistPreviewSendsEveryTrack(t *testing.T) {

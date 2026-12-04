@@ -83,7 +83,24 @@ The pages for it:
   *Available*. A count of what is pending shows in the nav. Old notification links to
   `#/approvals` open this page on *Pending*.
 - **Settings → Users** (admins): the second tab of Settings (the first is Lidarr).
-  Everyone who has signed in, with an Approver checkbox that saves at once.
+  Everyone who has signed in, with an Approver checkbox that saves at once. With
+  SoulSync configured, also each person's **SoulSync profile**: the profile their
+  approved playlists are made in, so each person's playlists sync to their own
+  media-server account (`POST /api/users/soulsync-profile` with `{"sub", "profile"}`,
+  `null` to unlink; `GET /api/soulsync/profiles` lists the choices).
+
+  SoulSync cannot be asked which profile belongs to an identity-provider account,
+  so a person who is not linked is matched by name: the one profile whose name is
+  theirs, ignoring case. The match is shown as *By name: …* and is linked for good
+  at their first approved playlist. A person with no link and no match has their
+  playlist requests stay pending, with an approver told why, until an admin links
+  them. It is the requester's profile that counts, never the approver's. The
+  SoulSync API key must be an admin key: only that may make a playlist for
+  another profile. albumarr checks at startup and on the Issues page (with
+  `GET /api/profiles`, which SoulSync refuses a read key with
+  `INSUFFICIENT_SCOPE`); a read key turns playlist requests off and shows
+  *SoulSync's API key is read-only* under Issues. A SoulSync that does not answer
+  is not held against the key.
 
 A page a role may not use is not in its nav, and opening its address sends the
 person to search; the server refuses the calls regardless. On a phone the nav is a

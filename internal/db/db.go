@@ -190,6 +190,11 @@ var migrations = []string{
 	ALTER TABLE requests ADD COLUMN image       TEXT    NOT NULL DEFAULT '';
 	ALTER TABLE requests ADD COLUMN track_count INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE requests ADD COLUMN target      TEXT    NOT NULL DEFAULT '';`,
+
+	// 6: the SoulSync profile a person's playlists are made in. NULL until an admin
+	// links it, or until the first approval links it by matching the person's name
+	// to a profile's. SoulSync cannot be asked by the identity provider's subject.
+	`ALTER TABLE users ADD COLUMN soulsync_profile INTEGER;`,
 }
 
 func (d *DB) migrate() error {

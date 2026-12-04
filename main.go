@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -178,8 +179,22 @@ func main() {
 	soul := soulsync.New(soulsyncURL, os.Getenv("ALBUMARR_SETTING_SOULSYNC_API_KEY"))
 	if soulsyncURL != "" && !soul.Enabled() {
 		logger.Warn().Msg("ALBUMARR_SETTING_SOULSYNC_URL is set without ALBUMARR_SETTING_SOULSYNC_API_KEY: playlist requests are off")
+	} else if soul.Enabled() {
+		// albumarr saves playlists for other people's profiles, which only an admin
+		// key may. A read key turns playlist requests off; a SoulSync that does not
+		// answer yet is not held against the key, and the Issues page checks again.
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			switch err := soul.Check(ctx); {
+			case errors.Is(err, soulsync.ErrReadOnlyKey):
+				logger.Error().Msg("ALBUMARR_SETTING_SOULSYNC_API_KEY is a read-only key: playlist requests are off until it is an admin key")
+			case err != nil:
+				logger.Warn().Err(err).Msg("could not check SoulSync's API key; playlist requests stay on, see the Issues page")
+			}
+		}()
 	}
-	flow.SetPlaylists(soul)
+	flow.SetPlaylists(soul, known)
 	authn := auth.New(roles, known, logger)
 
 	// Notifications through ntfy. Sending happens in a worker, never in a request;
@@ -204,7 +219,7 @@ func main() {
 	go poller.Run(ctx)
 
 	// Live checks against Lidarr, remembered briefly: the nav asks on every page load.
-	problems := issues.Combine(30*time.Second, service, authn, notifySettings)
+	problems := issues.Combine(30*time.Second, service, authn, notifySettings, soul)
 	covers := coverart.New(coverURL)
 	cat.SetPhotos(covers)
 	api.New(cat, covers, service, authn, known, flow, problems, logger).

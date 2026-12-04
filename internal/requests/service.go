@@ -26,7 +26,23 @@ type Fulfiller interface {
 type Playlists interface {
 	Enabled() bool
 	Resolve(ctx context.Context, source, link, id string) (soulsync.Playlist, error)
-	Add(ctx context.Context, p soulsync.Playlist) (string, error)
+	Profiles(ctx context.Context) ([]soulsync.Profile, error)
+	Add(ctx context.Context, p soulsync.Playlist, profile int64) (string, error)
+}
+
+// ProfileLinks is who is linked to which SoulSync profile (the users table).
+type ProfileLinks interface {
+	SoulSyncProfile(sub string) (int64, bool)
+	SetSoulSyncProfile(sub string, profile *int64) error
+}
+
+// NoProfileError means the requester is not linked to a SoulSync profile and none
+// matches their name, so there is nobody to make the playlist for. The request
+// stays pending until an admin links them.
+type NoProfileError struct{ Name string }
+
+func (e *NoProfileError) Error() string {
+	return fmt.Sprintf("%s is not linked to a SoulSync profile: link them under Settings → Users, then approve again", e.Name)
 }
 
 // PlaylistAsk is a playlist as SoulSync read it, to be recorded.
@@ -119,11 +135,59 @@ type Service struct {
 
 	observer Observer
 	pl       Playlists
+	links    ProfileLinks
 }
 
-// SetPlaylists lets people request playlists, which go to SoulSync. Nil, or a
-// SoulSync that is not configured, turns playlist requests off.
-func (s *Service) SetPlaylists(p Playlists) { s.pl = p }
+// SetPlaylists lets people request playlists, which go to SoulSync, each made in
+// the requester's SoulSync profile as links records it. Nil, or a SoulSync that is
+// not configured, turns playlist requests off.
+func (s *Service) SetPlaylists(p Playlists, links ProfileLinks) { s.pl, s.links = p, links }
+
+// profileFor is the SoulSync profile a request's playlist is made in: the one an
+// admin linked the requester to, or else the one profile whose name is the
+// requester's (ignoring case), which is then linked so it is not guessed again.
+// SoulSync cannot be asked which profile belongs to an identity-provider account,
+// and two people never share a name in a household, so the name is a safe first
+// guess; an admin can change the link at any time.
+func (s *Service) profileFor(ctx context.Context, who Person) (int64, error) {
+	if s.links != nil {
+		if id, ok := s.links.SoulSyncProfile(who.Sub); ok {
+			return id, nil
+		}
+	}
+	profiles, err := s.pl.Profiles(ctx)
+	if err != nil {
+		return 0, err
+	}
+	id, ok := MatchProfile(profiles, who.Name)
+	if !ok {
+		return 0, &NoProfileError{Name: who.Name}
+	}
+	if s.links != nil {
+		// A failed write only means the name is matched again next time.
+		_ = s.links.SetSoulSyncProfile(who.Sub, &id)
+	}
+	return id, nil
+}
+
+// MatchProfile is the one profile named name, ignoring case and surrounding
+// spaces. No match, or more than one, is no answer.
+func MatchProfile(profiles []soulsync.Profile, name string) (int64, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, false
+	}
+	var found int64
+	for _, p := range profiles {
+		if strings.EqualFold(strings.TrimSpace(p.Name), name) {
+			if found != 0 {
+				return 0, false
+			}
+			found = p.ID
+		}
+	}
+	return found, found != 0
+}
 
 // PlaylistsEnabled reports whether playlists can be requested.
 func (s *Service) PlaylistsEnabled() bool { return s.pl != nil && s.pl.Enabled() }
@@ -141,6 +205,14 @@ func (s *Service) ResolvePlaylist(ctx context.Context, p auth.Principal, source,
 		return soulsync.Playlist{}, soulsync.ErrBadLink
 	}
 	return s.pl.Resolve(ctx, source, link, id)
+}
+
+// SoulSyncProfiles lists the SoulSync profiles a person can be linked to.
+func (s *Service) SoulSyncProfiles(ctx context.Context) ([]soulsync.Profile, error) {
+	if !s.PlaylistsEnabled() {
+		return nil, catalog.ErrRequestsDisabled
+	}
+	return s.pl.Profiles(ctx)
 }
 
 // PendingPlaylist is the pending request for a playlist SoulSync read, if any.
@@ -323,12 +395,17 @@ func (s *Service) fulfil(ctx context.Context, rec Record) (catalog.RequestResult
 		res, err := s.f.Request(ctx, rec.AlbumID, rec.ArtistID)
 		return res, "", err
 	}
+	// Whose it is comes first: without a profile nothing should reach SoulSync.
+	profile, err := s.profileFor(ctx, rec.Requester)
+	if err != nil {
+		return "", "", err
+	}
 	key := strings.TrimPrefix(rec.AlbumID, PlaylistPrefix+rec.Source+":")
 	pl, err := s.pl.Resolve(ctx, rec.Source, rec.Link, key)
 	if err != nil {
 		return "", "", err
 	}
-	target, err := s.pl.Add(ctx, pl)
+	target, err := s.pl.Add(ctx, pl, profile)
 	switch {
 	case errors.Is(err, soulsync.ErrBusy) && target != "":
 		return catalog.RequestAddedUnsearched, target, nil

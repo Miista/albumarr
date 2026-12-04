@@ -15,6 +15,7 @@ import (
 	"github.com/Miista/albumarr/internal/auth"
 	"github.com/Miista/albumarr/internal/catalog"
 	"github.com/Miista/albumarr/internal/requests"
+	"github.com/Miista/albumarr/internal/soulsync"
 )
 
 const (
@@ -99,6 +100,8 @@ func TestDecisionErrorsMapToTheRightStatus(t *testing.T) {
 		"not allowed":         {requests.ErrForbidden, http.StatusForbidden},
 		"Lidarr is down":      {catalog.ErrUnavailable, http.StatusServiceUnavailable},
 		"requests turned off": {catalog.ErrRequestsDisabled, http.StatusForbidden},
+		"read-only SoulSync":  {soulsync.ErrReadOnlyKey, http.StatusBadGateway},
+		"nobody's playlist":   {&requests.NoProfileError{Name: "bob"}, http.StatusConflict},
 	} {
 		for _, path := range []string{"/api/requests/7/approve", "/api/requests/7/decline"} {
 			rec := postBody(muxWith(&fakeRequests{err: tc.err}, adminAuth()), path, `{}`, sameOrigin)
