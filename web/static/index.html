@@ -82,9 +82,11 @@
 
     <p class="banner" v-if="me && me.role !== 'none' && !me.requests_enabled"><span v-if="me.role === 'admin'">SoulSync is not set up, so nothing can be requested and what is in the library is not shown. <a href="#/issues" @click.prevent="go('issues')">See Issues</a></span><span v-else>Requesting is not available yet. An admin needs to set things up.</span></p>
 
-    <form class="search-box" @submit.prevent="search" role="search" v-if="!artist">
+    <!-- action and enterkeyhint give iOS's keyboard its blue Search key; the form is
+         still never sent, the page searches. Pressing it hides the keyboard, as there. -->
+    <form class="search-box" action="." @submit.prevent="search(); $refs.q && $refs.q.blur()" role="search" v-if="!artist">
       <svg class="search-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.8"></circle><path d="M10.6 10.6L14 14"></path></svg>
-      <input class="input" type="search" ref="q" v-model="query" @input="onInput" @keydown.escape="clear" :placeholder="me?.playlists_enabled ? 'Search albums or artists, or paste a playlist link…' : 'Search albums or artists…'" aria-label="Search albums or artists" autofocus autocomplete="off">
+      <input class="input" type="search" enterkeyhint="search" ref="q" v-model="query" @input="onInput" @keydown.escape="clear" :placeholder="me?.playlists_enabled ? 'Search albums or artists, or paste a playlist link…' : 'Search albums or artists…'" aria-label="Search albums or artists" autofocus autocomplete="off">
       <!-- Pressing it must not take the focus from the field: on a phone that closes the
            keyboard, and someone clearing the box is about to type again. -->
       <button type="button" class="search-clear" v-if="query" @pointerdown.prevent @mousedown.prevent @click="clear(); $refs.q && $refs.q.focus()" aria-label="Clear search">
