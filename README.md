@@ -109,6 +109,11 @@ The pages for it:
   Android" or "3 tracks from OK Computer", with the tracks listed. The menu sorts (*Most
   recent*, *Last modified*) and filters (*All*, *Pending*, *Approved*, *Starting later*,
   *Declined*). A count of what is pending shows in the nav.
+- **Settings → SoulSync** (admins): SoulSync's address and API key, with **Test
+  connection**, which says whether the key is an admin key and how many profiles it sees.
+  A save takes effect at once, no restart. The saved key is never shown again; leave the
+  field empty to keep it. Changing the address means typing the key again, so a saved key
+  is never sent somewhere new.
 - **Settings → Users** (admins): everyone who has signed in, with an Approver checkbox,
   and each person's **SoulSync profile** (see below). Both save at once.
 
@@ -154,6 +159,7 @@ checks at once; the nav count is remembered for 30 seconds.
 
 | Issue | Severity |
 |---|---|
+| SoulSync is not set up (Settings → SoulSync) | error |
 | SoulSync's API key is read-only (requests are off until it is an admin key) | error |
 | SoulSync rejected the API key | error |
 | SoulSync cannot be reached | error |
@@ -238,6 +244,7 @@ services:
     ports: ["127.0.0.1:8768:8768"]   # or put it behind your reverse proxy instead
     environment:
       SOULSEERR_SETTING_MUSICBRAINZ_CONTACT: https://example.org/you   # required
+      # SoulSync can be set in Settings → SoulSync instead; set here, it is locked there.
       SOULSEERR_SETTING_SOULSYNC_URL: http://soulsync:8008
       SOULSEERR_SETTING_SOULSYNC_API_KEY: sk_...                       # an admin-scope SoulSync key
     volumes:
@@ -247,7 +254,7 @@ volumes:
 ```
 
 - **Platforms and tags.** `linux/amd64` and `linux/arm64`. `latest` follows the main
-  branch, `1.2.3` and `1.2` follow releases, and a short commit id pins an exact build.
+  branch, `next` the `next` branch (soulseerr before it lands on main), `1.2.3` and `1.2` follow releases, and a short commit id pins an exact build.
   Each image carries a build provenance attestation and an SBOM.
 - **What is in it.** The static binary and nothing else (distroless: no shell, no package
   manager). `soulseerr version` prints the version.
@@ -266,8 +273,8 @@ volumes:
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `SOULSEERR_SETTING_MUSICBRAINZ_CONTACT` | yes | | An email address or a project URL. MusicBrainz requires a way to contact whoever runs an application, in the User-Agent. It is sent to MusicBrainz only. |
-| `SOULSEERR_SETTING_SOULSYNC_URL` | yes, to request anything | | SoulSync's address, as soulseerr reaches it |
-| `SOULSEERR_SETTING_SOULSYNC_API_KEY` | yes, to request anything | | A SoulSync API key with the **admin** scope (Settings → SoulSync API). A read key turns requests off. |
+| `SOULSEERR_SETTING_SOULSYNC_URL` | no, if set in Settings → SoulSync | | SoulSync's address, as soulseerr reaches it |
+| `SOULSEERR_SETTING_SOULSYNC_API_KEY` | no, if set in Settings → SoulSync | | A SoulSync API key with the **admin** scope (Settings → SoulSync API). A read key turns requests off. |
 | `SOULSEERR_SETTING_NOTIFICATIONS_*` | no | | The ntfy settings (see Notifications) |
 | `SOULSEERR_SETTINGS_READONLY` | no | off | `true` locks the Settings page |
 | `SOULSEERR_DATA_DIR` | no | `/app/data` | Where `soulseerr.db`, `backup/` and `auth/` are kept |
@@ -277,6 +284,9 @@ volumes:
 | `SOULSEERR_SETTING_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error` |
 | `SOULSEERR_ADDR` | no | `127.0.0.1:8768` | Listen address. The image sets `:8768`. |
 
+Setting either SoulSync variable locks both fields on the page together, so a key typed
+there is never paired with an address it was not meant for.
+
 The `SOULSEERR_SETTING_LIDARR_*` variables of earlier versions are no longer used; one
 that is still set is reported in the log.
 
@@ -284,8 +294,9 @@ that is still set is reported in the log.
 
 Everything soulseerr keeps lives in one SQLite database, `soulseerr.db` in the data
 directory (pure-Go driver, `modernc.org/sqlite`): the users (approvers, SoulSync profile
-links), the request records, and the notification settings. The file is 0600 and so is
-its write-ahead log, because it holds the ntfy credentials. The schema is versioned in
+links), the request records, the SoulSync address and key, and the notification settings.
+The file is 0600 and so is its write-ahead log, because it holds the SoulSync key and the
+ntfy credentials. The schema is versioned in
 `PRAGMA user_version` and migrated at start; a database written by a newer soulseerr is
 refused.
 

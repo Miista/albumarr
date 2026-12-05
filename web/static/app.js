@@ -27,7 +27,7 @@ function api(url, opts) {
 const HASHES = { requests: '#/requests', issues: '#/issues', settings: '#/settings', account: '#/account' };
 const PAGE_OF_HASH = { '#/requests': 'requests', '#/approvals': 'requests', '#/issues': 'issues', '#/settings': 'settings', '#/settings/users': 'settings', '#/settings/notifications': 'settings', '#/account': 'account' };
 const TAB_OF_HASH = { '#/settings/users': 'users', '#/settings/notifications': 'notifications' };
-const HASH_OF_TAB = { users: '#/settings/users', notifications: '#/settings' };
+const HASH_OF_TAB = { soulsync: '#/settings', notifications: '#/settings/notifications', users: '#/settings/users' };
 
 // The theme: 'auto' follows the device, 'light' and 'dark' are a choice. <html data-theme> always
 // holds what is shown (light or dark); the head sets it before the first paint, and this keeps
@@ -111,7 +111,7 @@ function App() {
     // --- settings page ---
 
     page: 'search',
-    settingsTab: 'notifications', // notifications | users
+    settingsTab: 'soulsync', // soulsync | notifications | users
     me: null, // GET /api/me: who is signed in and what they may do
 
     // requests: a person's own, or everyone's for approvers and admins
@@ -148,6 +148,16 @@ function App() {
     soulProfiles: { enabled: false, profiles: [], matches: {} },
 
     // Notifications (admins): the ntfy server and the shared channel
+    // SoulSync (admins): where it is and the key
+    scfg: null, // GET /api/soulsync
+    serror: '',
+    sform: null,
+    stesting: false,
+    stest: null,
+    ssaving: false,
+    sstate: '',
+    ssaveError: '',
+
     ncfg: null, // GET /api/notifications
     nerror: '',
     nform: null,
@@ -229,6 +239,7 @@ function App() {
       if (page === 'settings') {
         this.loadUsers();
         this.loadNotifications();
+        this.loadSoulSync();
       } else if (page === 'account') {
         this.loadAccount();
       } else if (page === 'requests') {
@@ -262,9 +273,117 @@ function App() {
     openLink(link) {
       if (this.selected) this.close();
       if (!link.startsWith('#/settings')) return this.go('issues');
-      this.settingsTab = TAB_OF_HASH[link] || 'notifications';
+      this.settingsTab = TAB_OF_HASH[link] || 'soulsync';
       history.pushState(null, '', location.pathname + link);
       this.showPage('settings');
+    },
+
+    // ---- Settings -> SoulSync ----
+    //
+    // Where SoulSync is and the key soulseerr uses with it. The key never comes to
+    // the page: its field starts empty, and empty means keep the saved one. A new
+    // address needs the key typed again; the server refuses otherwise.
+
+    slock(key) {
+      return this.scfg && this.scfg.locks ? this.scfg.locks['soulsync.' + key] : null;
+    },
+
+    slockText(key) {
+      const l = this.slock(key);
+      if (!l) return '';
+      if (l.reason === 'env') return 'Managed by ' + l.env_var;
+      if (l.reason === 'paired') return 'Locked with ' + l.env_var;
+      return 'Read-only';
+    },
+
+    async loadSoulSync() {
+      this.serror = '';
+      try {
+        const res = await api('/api/soulsync', { cache: 'no-store' });
+        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+        this.applySoulSync(await res.json());
+        if (this.scfg.configured && !this.stest) this.testSoulSync(true);
+      } catch (e) {
+        this.serror = e.message;
+      }
+    },
+
+    applySoulSync(c) {
+      this.scfg = c;
+      this.sform = { url: c.values.url, api_key: '' };
+    },
+
+    schanges() {
+      if (!this.scfg || !this.sform) return {};
+      const out = {};
+      if (!this.slock('url') && this.sform.url.trim() !== this.scfg.values.url) out.url = this.sform.url.trim();
+      if (!this.slock('api_key') && this.sform.api_key.trim() !== '') out.api_key = this.sform.api_key.trim();
+      return out;
+    },
+
+    sdirty() {
+      return Object.keys(this.schanges()).length > 0;
+    },
+
+    sbar() {
+      if (this.sstate === 'failed') return { cls: 'failed', msg: this.ssaveError };
+      if (this.ssaving) return { cls: 'dirty', msg: 'Saving…' };
+      if (this.sstate === 'saved') return { cls: 'saved', msg: 'Settings saved' };
+      if (this.sdirty()) return { cls: 'dirty', msg: 'You have unsaved changes' };
+      return { cls: '', msg: '' };
+    },
+
+    sdiscard() {
+      if (!this.scfg) return;
+      this.applySoulSync(this.scfg);
+      this.sstate = '';
+      this.ssaveError = '';
+    },
+
+    async saveSoulSync() {
+      const body = this.schanges();
+      if (this.ssaving || !Object.keys(body).length) return;
+      this.ssaving = true;
+      this.sstate = '';
+      try {
+        this.applySoulSync(await this.send('/api/soulsync', body));
+        this.sstate = 'saved';
+        setTimeout(() => { if (this.sstate === 'saved') this.sstate = ''; }, 3000);
+        this.stest = null;
+        if (this.scfg.configured) this.testSoulSync(true);
+        this.loadIssues(true, true);
+        this.loadMe(); // what may be requested follows SoulSync being there
+      } catch (e) {
+        this.ssaveError = e.message;
+        this.sstate = 'failed';
+      } finally {
+        this.ssaving = false;
+      }
+    },
+
+    // loadMe refreshes what the signed-in person may do, without leaving the page.
+    async loadMe() {
+      try {
+        const res = await api('/api/me', { cache: 'no-store' });
+        if (res.ok) this.me = await res.json();
+      } catch (e) {
+        /* the page keeps what it had */
+      }
+    },
+
+    // testSoulSync tries what is on the page without saving it; empty fields are
+    // the saved values. quiet is the check on opening the tab.
+    async testSoulSync(quiet) {
+      if (this.stesting || !this.sform) return;
+      this.stesting = true;
+      if (!quiet) this.stest = null;
+      try {
+        this.stest = await this.send('/api/soulsync/test', { url: this.sform.url.trim(), api_key: this.sform.api_key.trim() });
+      } catch (e) {
+        this.stest = { ok: false, message: e.message };
+      } finally {
+        this.stesting = false;
+      }
     },
 
     // ---- Settings -> Notifications ----
@@ -1005,7 +1124,7 @@ function App() {
         history.replaceState(null, '', location.pathname + '#/requests');
       }
       const page = PAGE_OF_HASH[location.hash];
-      if (page === 'settings') this.settingsTab = TAB_OF_HASH[location.hash] || 'notifications';
+      if (page === 'settings') this.settingsTab = TAB_OF_HASH[location.hash] || 'soulsync';
       if (page) {
         if (this.selected) {
           detailSeq++;

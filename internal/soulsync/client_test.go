@@ -349,8 +349,10 @@ func TestAnUnreachableSoulSyncIsAnIssue(t *testing.T) {
 	if !c.Enabled() {
 		t.Error("a SoulSync that is down says nothing about the key")
 	}
-	if New("", "").Issues(context.Background()) != nil {
-		t.Error("no SoulSync configured is not an issue")
+	// Everything is requested from SoulSync, so one not set up is an error that
+	// says where to set it.
+	if ids := issueIDs(New("", "").Issues(context.Background())); len(ids) != 1 || ids[0] != "soulsync-not-configured" {
+		t.Errorf("not set up: %v", ids)
 	}
 }
 

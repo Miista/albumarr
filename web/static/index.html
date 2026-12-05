@@ -80,7 +80,7 @@
       <p class="lede">Search for an album or an artist, and see what is already in the library.<span v-if="me?.playlists_enabled"> Or paste a playlist link to request the whole playlist.</span></p>
     </div>
 
-    <p class="banner" v-if="me && me.role !== 'none' && !me.requests_enabled"><span v-if="me.role === 'admin'">SoulSync is not set up, so nothing can be requested and what is in the library is not shown. <a href="#/issues" @click.prevent="go('issues')">See Issues</a></span><span v-else>Requesting is not available yet. An admin needs to set things up.</span></p>
+    <p class="banner" v-if="me && me.role !== 'none' && !me.requests_enabled"><span v-if="me.role === 'admin'">SoulSync is not set up, so nothing can be requested and what is in the library is not shown. <a href="#/settings" @click.prevent="openLink('#/settings')">Set it up</a></span><span v-else>Requesting is not available yet. An admin needs to set things up.</span></p>
 
     <!-- action and enterkeyhint give iOS's keyboard its blue Search key; the form is
          still never sent, the page searches. Pressing it hides the keyboard, as there. -->
@@ -254,14 +254,58 @@
     </div>
 
     <select class="input plain settings-switch" aria-label="Settings section" :value="settingsTab" @change="goSettingsTab($event.target.value)">
+      <option value="soulsync">SoulSync</option>
       <option value="notifications">Notifications</option>
       <option value="users">Users</option>
     </select>
 
     <nav class="subtabs" aria-label="Settings sections">
-      <a href="#/settings" :class="{ active: settingsTab === 'notifications' }" @click.prevent="goSettingsTab('notifications')">Notifications</a>
+      <a href="#/settings" :class="{ active: settingsTab === 'soulsync' }" @click.prevent="goSettingsTab('soulsync')">SoulSync</a>
+      <a href="#/settings/notifications" :class="{ active: settingsTab === 'notifications' }" @click.prevent="goSettingsTab('notifications')">Notifications</a>
       <a href="#/settings/users" :class="{ active: settingsTab === 'users' }" @click.prevent="goSettingsTab('users')">Users</a>
     </nav>
+
+    <!-- SoulSync: where it is, and the admin key soulseerr uses with it -->
+    <div class="cards" v-if="!scfg && !serror && settingsTab === 'soulsync'" role="status" aria-label="Loading">
+      <section class="card sk-card" aria-hidden="true">
+        <div class="sk-card-head"><span class="sk-block sk-icon"></span><span class="sk-card-title"><span class="sk-line w30"></span><span class="sk-line w55"></span></span></div>
+        <div class="sk-field" v-for="j in 2" :key="j"><span class="sk-line w30"></span><span class="sk-block sk-input"></span></div>
+      </section>
+    </div>
+    <p class="error-text" v-if="serror && settingsTab === 'soulsync'" role="alert">{{ serror }}</p>
+    <p class="banner" v-if="scfg && settingsTab === 'soulsync' && scfg.read_only">Settings are read-only (<code>SOULSEERR_SETTINGS_READONLY</code>). Nothing here can be changed from the page.</p>
+    <form class="cards with-bar" v-if="scfg && sform && settingsTab === 'soulsync'" @submit.prevent="saveSoulSync" autocomplete="off">
+      <section class="card">
+        <div class="card-head">
+          <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9 3v11.55A4 4 0 1 0 11 18V8h6V3H9z"></path></svg></div>
+          <div class="card-text"><h2>SoulSync</h2><p>Every request goes here: albums and tracks onto the asker's wishlist, playlists as theirs. It also says what is already in the library.</p></div>
+          <span class="conn-pill" :class="scfg.configured ? 'on' : 'off'">{{ scfg.configured ? 'Configured' : 'Not configured' }}</span>
+        </div>
+        <div class="card-grid">
+          <div class="field">
+            <label class="field-label" for="s-url">Address <span class="lock-label" v-if="slock('url')" :title="slockText('url')">{{ slockText('url') }}</span></label>
+            <input id="s-url" class="input plain" :class="{ locked: slock('url') }" type="url" inputmode="url" v-model="sform.url" :readonly="slock('url') ? true : null" placeholder="http://soulsync:8008" autocapitalize="off" autocorrect="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label class="field-label" for="s-key">API key <span class="lock-label" v-if="slock('api_key')" :title="slockText('api_key')">{{ slockText('api_key') }}</span></label>
+            <input id="s-key" class="input plain" :class="{ locked: slock('api_key') }" type="password" v-model="sform.api_key" :readonly="slock('api_key') ? true : null" :placeholder="scfg.values.api_key_set ? scfg.values.api_key + ' (saved, type to replace)' : 'SoulSync → Settings → SoulSync API'" autocomplete="new-password" autocapitalize="off" spellcheck="false">
+            <p class="hint">An <strong>admin</strong> key: soulseerr puts requests on each person's own wishlist, which a read key may not. Changing the address means typing the key again.</p>
+          </div>
+        </div>
+        <div class="card-foot">
+          <button type="button" class="btn btn-test" @click="testSoulSync(false)" :disabled="stesting">
+            <span class="spinner" v-if="stesting"></span>{{ stesting ? 'Testing…' : 'Test connection' }}
+          </button>
+          <span class="msg ok" v-if="stest && stest.ok">{{ stest.message }}</span>
+          <span class="msg bad" v-if="stest && !stest.ok">{{ stest.message }}</span>
+        </div>
+      </section>
+      <div class="save-bar" v-if="!scfg.read_only && sbar().cls" :class="sbar().cls" role="status">
+        <span class="msg"><span class="dot"></span>{{ sbar().msg }}</span>
+        <button type="button" class="btn btn-ghost" @click="sdiscard" :disabled="ssaving || !sdirty()">Discard</button>
+        <button type="submit" class="btn primary" :disabled="ssaving || !sdirty()"><span class="spinner" v-if="ssaving"></span>Save</button>
+      </div>
+    </form>
 
     <div class="cards" v-if="!ncfg && !nerror && settingsTab === 'notifications'" role="status" aria-label="Loading">
       <section class="card sk-card" v-for="i in 2" :key="i" aria-hidden="true">

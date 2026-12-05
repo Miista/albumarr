@@ -15,6 +15,8 @@ import (
 	"github.com/Miista/soulseerr/internal/issues"
 	"github.com/Miista/soulseerr/internal/notify"
 	"github.com/Miista/soulseerr/internal/requests"
+	"github.com/Miista/soulseerr/internal/settings"
+	"github.com/Miista/soulseerr/internal/soulsync"
 	"github.com/Miista/soulseerr/internal/users"
 )
 
@@ -239,6 +241,9 @@ var routes = []struct {
 	{"GET", "/api/users", "", auth.Admin},
 	{"POST", "/api/users/approver", `{"sub":"sub-user","approver":true}`, auth.Admin},
 	{"POST", "/api/users/soulsync-profile", `{"sub":"sub-user","profile":2}`, auth.Admin},
+	{"GET", "/api/soulsync", "", auth.Admin},
+	{"POST", "/api/soulsync", `{"url":"http://soulsync:8008","api_key":"k"}`, auth.Admin},
+	{"POST", "/api/soulsync/test", `{"url":"http://soulsync:8008","api_key":"k"}`, auth.Admin},
 	{"GET", "/api/soulsync/profiles", "", auth.Admin},
 }
 
@@ -252,20 +257,40 @@ type rig struct {
 	notifyA  *fakeNotifyAdmin
 	notifyU  *fakeNotifyUser
 	artists  *fakeArtists
+	soul     *fakeSoulConf
+}
+
+// fakeSoulConf stands in for the SoulSync settings.
+type fakeSoulConf struct {
+	reads   int
+	patches []soulsync.Patch
+	tests   []string
+	err     error
+}
+
+func (f *fakeSoulConf) View() soulsync.View { f.reads++; return soulsync.View{Configured: true} }
+func (f *fakeSoulConf) Patch(_ context.Context, p soulsync.Patch) (soulsync.View, error) {
+	f.patches = append(f.patches, p)
+	return soulsync.View{Configured: true}, f.err
+}
+func (f *fakeSoulConf) Test(_ context.Context, url, key string) (soulsync.TestResult, error) {
+	f.tests = append(f.tests, url+"|"+key)
+	return soulsync.TestResult{OK: true, Message: "Connected"}, f.err
 }
 
 func newRig(a Authenticator) *rig {
 	r := &rig{cat: &fakeCatalog{}, covers: &fakeCovers{data: []byte("img"), ct: "image/png"}, users: &fakeUsers{},
 		requests: &fakeRequests{out: requests.Outcome{Result: "added"}}, issues: &fakeIssues{},
-		notifyA: &fakeNotifyAdmin{}, notifyU: &fakeNotifyUser{}, artists: &fakeArtists{}}
+		notifyA: &fakeNotifyAdmin{}, notifyU: &fakeNotifyUser{}, artists: &fakeArtists{}, soul: &fakeSoulConf{}}
 	r.mux = http.NewServeMux()
-	New(r.cat, r.covers, a, r.users, r.requests, r.issues, zerolog.Nop()).Notifications(r.notifyA, r.notifyU).Artists(r.artists).Routes(r.mux)
+	New(r.cat, r.covers, a, r.users, r.requests, r.issues, zerolog.Nop()).Notifications(r.notifyA, r.notifyU).Artists(r.artists).SoulSync(r.soul).Routes(r.mux)
 	return r
 }
 
 // touched reports whether anything behind the handlers was reached.
 func (r *rig) touched() bool {
 	return r.cat.searchCalls+r.cat.detailCalls != 0 || r.requests.calls+r.requests.listCalls != 0 || r.artists.calls != 0 || r.covers.lastID != "" ||
+		r.soul.reads+len(r.soul.patches)+len(r.soul.tests) != 0 ||
 		r.users.calls+r.users.reads != 0 || r.issues.issueCalls+r.issues.freshCalls != 0 || len(r.notifyA.patches)+len(r.notifyA.tests)+r.notifyA.reads != 0 || len(r.notifyU.views)+len(r.notifyU.saves)+len(r.notifyU.tests) != 0
 }
 
@@ -356,6 +381,36 @@ func TestMeTellsEveryoneWhoTheyAreAndLeaksNothingToAnOutsider(t *testing.T) {
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Error("who you are must not be cached")
+	}
+}
+
+func TestSoulSyncSettingsRoutes(t *testing.T) {
+	rg := newRig(adminAuth())
+	rec := call(rg, "POST", "/api/soulsync", `{"url":"http://soulsync:8008","api_key":"sk"}`)
+	if rec.Code != 200 || len(rg.soul.patches) != 1 || *rg.soul.patches[0].URL != "http://soulsync:8008" || *rg.soul.patches[0].APIKey != "sk" {
+		t.Fatalf("%d %+v", rec.Code, rg.soul.patches)
+	}
+	// Leaving the key out keeps the saved one: it arrives as nil, not "".
+	call(rg, "POST", "/api/soulsync", `{"url":"http://soulsync:8008"}`)
+	if rg.soul.patches[1].APIKey != nil {
+		t.Errorf("a missing key must reach the settings as nil")
+	}
+	rg.soul.err = &settings.ValidationError{Message: "Type the API key again"}
+	if rec := call(rg, "POST", "/api/soulsync", `{"url":"http://elsewhere:1"}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "Type the API key again") {
+		t.Errorf("a validation message is shown: %d %s", rec.Code, rec.Body)
+	}
+	rg.soul.err = settings.ErrReadOnly
+	if rec := call(rg, "POST", "/api/soulsync", `{}`); rec.Code != 403 {
+		t.Errorf("read-only: %d", rec.Code)
+	}
+	if rec := call(rg, "POST", "/api/soulsync", `{"url":"x","role":"admin"}`); rec.Code != 400 {
+		t.Errorf("an unknown field: %d", rec.Code)
+	}
+	req := httptest.NewRequest("POST", "/api/soulsync", strings.NewReader(`{"url":"http://evil"}`))
+	plain := httptest.NewRecorder()
+	rg.mux.ServeHTTP(plain, req)
+	if plain.Code != 403 {
+		t.Errorf("without the write header: %d", plain.Code)
 	}
 }
 

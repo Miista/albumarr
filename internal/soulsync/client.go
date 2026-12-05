@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -105,14 +106,16 @@ const (
 	maxBody      = 16 << 20
 )
 
-// Client talks to one SoulSync.
+// Client talks to one SoulSync. Its address and key can be replaced while it
+// serves (the settings page applies a change at once), so they are read under a
+// lock.
 type Client struct {
+	mu   sync.RWMutex
 	base string
 	key  string
 	http *http.Client
 	// readOnly is set when SoulSync said the key is a read key. It turns
-	// playlists off until a check finds an admin key (only a restart can bring
-	// a new key, but a check costs nothing and SoulSync is the judge).
+	// requests off until a check finds an admin key, or another key is set.
 	readOnly atomic.Bool
 }
 
@@ -120,14 +123,37 @@ type Client struct {
 // Settings → SoulSync API. Saving a playlist is a write, so it must not be a read
 // key. With either missing the client is not configured and every call says so.
 func New(base, key string) *Client {
-	return &Client{base: strings.TrimRight(strings.TrimSpace(base), "/"), key: strings.TrimSpace(key), http: &http.Client{}}
+	c := &Client{http: &http.Client{}}
+	c.SetConfig(base, key)
+	return c
+}
+
+// SetConfig points the client at another SoulSync, or another key. What was
+// learned about the old key (that it was a read key) is forgotten.
+func (c *Client) SetConfig(base, key string) {
+	c.mu.Lock()
+	c.base, c.key = strings.TrimRight(strings.TrimSpace(base), "/"), strings.TrimSpace(key)
+	c.mu.Unlock()
+	c.readOnly.Store(false)
+}
+
+func (c *Client) conf() (base, key string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.base, c.key
 }
 
 // Enabled reports whether a SoulSync is configured with a key that may write:
 // not known to be a read key.
 func (c *Client) Enabled() bool { return c.configured() && !c.readOnly.Load() }
 
-func (c *Client) configured() bool { return c != nil && c.base != "" && c.key != "" }
+func (c *Client) configured() bool {
+	if c == nil {
+		return false
+	}
+	base, key := c.conf()
+	return base != "" && key != ""
+}
 
 // Check asks SoulSync whether the key is an admin key, with a route only an admin
 // key may use: nil for an admin key, ErrReadOnlyKey for a read key, and
@@ -146,11 +172,15 @@ func (c *Client) Check(ctx context.Context) error {
 	return err
 }
 
-// Issues is what is wrong with SoulSync, for the Issues page. Without a SoulSync
-// configured there is nothing: playlists are simply not offered.
+// Issues is what is wrong with SoulSync, for the Issues page. Everything is
+// requested from SoulSync, so one that is not set up is an error too.
 func (c *Client) Issues(ctx context.Context) []issues.Issue {
 	if !c.configured() {
-		return nil
+		return []issues.Issue{{
+			ID: "soulsync-not-configured", Severity: issues.Error, Title: "SoulSync is not set up",
+			Detail: "soulseerr sends every request to SoulSync and asks it what is in the library. Without it nothing can be requested.",
+			Fix:    "Enter SoulSync's address and an admin API key under Settings → SoulSync.", Link: "#/settings",
+		}}
 	}
 	switch err := c.Check(ctx); {
 	case err == nil:
@@ -158,20 +188,20 @@ func (c *Client) Issues(ctx context.Context) []issues.Issue {
 	case errors.Is(err, ErrReadOnlyKey):
 		return []issues.Issue{{
 			ID: "soulsync-key-read-only", Severity: issues.Error, Title: "SoulSync's API key is read-only",
-			Detail: "soulseerr saves playlists in SoulSync for the person who asked, and a read key may not. Playlist requests are off.",
-			Fix:    "In SoulSync, create an API key with the admin scope (Settings → SoulSync API), put it in SOULSEERR_SETTING_SOULSYNC_API_KEY and restart soulseerr.",
+			Detail: "soulseerr puts requests on the asker's own wishlist and playlists in SoulSync, which only an admin key may do. Requests are off.",
+			Fix:    "In SoulSync, create an API key with the admin scope (Settings → SoulSync API) and enter it under Settings → SoulSync.", Link: "#/settings",
 		}}
 	case errors.Is(err, ErrKeyRejected):
 		return []issues.Issue{{
 			ID: "soulsync-key-rejected", Severity: issues.Error, Title: "SoulSync rejected the API key",
-			Detail: "soulseerr reached SoulSync, but it did not accept the key, so playlist requests cannot be approved.",
-			Fix:    "Create an admin API key in SoulSync (Settings → SoulSync API), put it in SOULSEERR_SETTING_SOULSYNC_API_KEY and restart soulseerr.",
+			Detail: "soulseerr reached SoulSync, but it did not accept the key, so nothing can be requested.",
+			Fix:    "Create an admin API key in SoulSync (Settings → SoulSync API) and enter it under Settings → SoulSync.", Link: "#/settings",
 		}}
 	default:
 		return []issues.Issue{{
 			ID: "soulsync-unreachable", Severity: issues.Error, Title: "SoulSync cannot be reached",
-			Detail: "soulseerr could not get an answer from SoulSync. It may be down or restarting, or the address may be wrong. Playlist requests cannot be approved meanwhile.",
-			Fix:    "Check that SoulSync is running and that SOULSEERR_SETTING_SOULSYNC_URL is right, then check again.",
+			Detail: "soulseerr could not get an answer from SoulSync. It may be down or restarting, or the address may be wrong. Nothing can be requested meanwhile.",
+			Fix:    "Check that SoulSync is running and that the address under Settings → SoulSync is right, then check again.", Link: "#/settings",
 		}}
 	}
 }
@@ -504,11 +534,12 @@ func (c *Client) callAs(ctx context.Context, method, path string, profile int64,
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	base, key := c.conf()
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.key)
+	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Accept", "application/json")
 	if profile > 0 {
 		req.Header.Set("X-Profile-Id", strconv.FormatInt(profile, 10))

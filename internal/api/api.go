@@ -125,6 +125,7 @@ type Server struct {
 	notifyA  NotifyAdmin
 	notifyU  NotifyUser
 	artists  Artists
+	soulConf SoulSyncSettings
 	lists    Playlists
 	log      zerolog.Logger
 }
@@ -148,6 +149,78 @@ func (s *Server) Artists(a Artists) *Server {
 func (s *Server) Notifications(a NotifyAdmin, u NotifyUser) *Server {
 	s.notifyA, s.notifyU = a, u
 	return s
+}
+
+// SoulSyncSettings is the SoulSync connection as the settings page edits it.
+type SoulSyncSettings interface {
+	View() soulsync.View
+	Patch(ctx context.Context, p soulsync.Patch) (soulsync.View, error)
+	Test(ctx context.Context, url, key string) (soulsync.TestResult, error)
+}
+
+// SoulSync gives the server the SoulSync settings. Without them those routes
+// answer 404.
+func (s *Server) SoulSync(c SoulSyncSettings) *Server {
+	s.soulConf = c
+	return s
+}
+
+func (s *Server) handleSoulSyncSettings(w http.ResponseWriter, r *http.Request) {
+	if s.soulConf == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, s.soulConf.View())
+}
+
+func (s *Server) handleSaveSoulSyncSettings(w http.ResponseWriter, r *http.Request) {
+	if s.soulConf == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !writeGuard(w, r) {
+		return
+	}
+	var body struct {
+		URL    *string `json:"url"`
+		APIKey *string `json:"api_key"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	s.log.Info().Str("by", who(r).Sub).Msg(who(r).Name + " is changing the SoulSync settings")
+	v, err := s.soulConf.Patch(r.Context(), soulsync.Patch{URL: body.URL, APIKey: body.APIKey})
+	if err != nil {
+		s.settingsFailure(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, v)
+}
+
+func (s *Server) handleTestSoulSyncSettings(w http.ResponseWriter, r *http.Request) {
+	if s.soulConf == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !writeGuard(w, r) {
+		return
+	}
+	var body struct {
+		URL    string `json:"url"`
+		APIKey string `json:"api_key"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	res, err := s.soulConf.Test(r.Context(), body.URL, body.APIKey)
+	if err != nil {
+		s.settingsFailure(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, res)
 }
 
 // New returns a Server.
@@ -210,6 +283,9 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/requests/{id}", s.guard(auth.User, s.handleDeleteRequest))
 	mux.HandleFunc("GET /api/cover/{id}", s.guard(auth.User, s.handleCover))
 	mux.HandleFunc("GET /api/issues", s.guard(auth.Admin, s.handleIssues))
+	mux.HandleFunc("GET /api/soulsync", s.guard(auth.Admin, s.handleSoulSyncSettings))
+	mux.HandleFunc("POST /api/soulsync", s.guard(auth.Admin, s.handleSaveSoulSyncSettings))
+	mux.HandleFunc("POST /api/soulsync/test", s.guard(auth.Admin, s.handleTestSoulSyncSettings))
 	mux.HandleFunc("GET /api/notifications", s.guard(auth.Admin, s.handleNotifications))
 	mux.HandleFunc("POST /api/notifications", s.guard(auth.Admin, s.handleSaveNotifications))
 	mux.HandleFunc("POST /api/notifications/test", s.guard(auth.Admin, s.handleTestNotifications))

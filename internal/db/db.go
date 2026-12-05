@@ -243,6 +243,15 @@ var migrations = []string{
 	`DROP TABLE lidarr;
 	ALTER TABLE requests DROP COLUMN available_notified;
 	ALTER TABLE requests RENAME COLUMN lidarr_result TO result;`,
+
+	// 9: the SoulSync connection, set on the settings page (one row). An
+	// environment variable still wins over it.
+	`CREATE TABLE soulsync (
+		id      INTEGER PRIMARY KEY CHECK (id = 1),
+		url     TEXT    NOT NULL DEFAULT '',
+		api_key TEXT    NOT NULL DEFAULT ''
+	);
+	INSERT INTO soulsync (id) VALUES (1);`,
 }
 
 func (d *DB) migrate() error {

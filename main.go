@@ -159,16 +159,19 @@ func main() {
 	// Everything is requested from SoulSync: albums and their tracks onto the
 	// requester's wishlist, playlists as their mirrors. SoulSync also says what is
 	// already in the library.
-	soulsyncURL := os.Getenv("SOULSEERR_SETTING_SOULSYNC_URL")
-	if soulsyncURL != "" {
-		requireHTTPURL(logger, "SOULSEERR_SETTING_SOULSYNC_URL", soulsyncURL)
+	// Where SoulSync is comes from the settings page, or an environment variable
+	// that pins it; a change on the page applies at once.
+	if v := os.Getenv("SOULSEERR_SETTING_SOULSYNC_URL"); v != "" {
+		requireHTTPURL(logger, "SOULSEERR_SETTING_SOULSYNC_URL", v)
 	}
-	soul := soulsync.New(soulsyncURL, os.Getenv("SOULSEERR_SETTING_SOULSYNC_API_KEY"))
-	switch {
-	case soulsyncURL == "":
-		logger.Warn().Msg("SOULSEERR_SETTING_SOULSYNC_URL is not set: nothing can be requested, and what is in the library is not shown")
-	case !soul.Enabled():
-		logger.Warn().Msg("SOULSEERR_SETTING_SOULSYNC_URL is set without SOULSEERR_SETTING_SOULSYNC_API_KEY: requests are off")
+	soul := soulsync.New("", "")
+	soulSettings, err := soulsync.NewSettings(soulsync.NewSettingsStore(database), soul, logger)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("cannot read the SoulSync settings from the database")
+	}
+	switch r := soulSettings.Resolved(); {
+	case !r.Configured():
+		logger.Warn().Msg("SoulSync is not set up: set its address and API key on the settings page. Until then nothing can be requested")
 	default:
 		// soulseerr saves requests for other people's profiles, which only an admin
 		// key may. A read key turns requests off; a SoulSync that does not answer
@@ -178,7 +181,7 @@ func main() {
 			defer cancel()
 			switch err := soul.Check(ctx); {
 			case errors.Is(err, soulsync.ErrReadOnlyKey):
-				logger.Error().Msg("SOULSEERR_SETTING_SOULSYNC_API_KEY is a read-only key: requests are off until it is an admin key")
+				logger.Error().Msg("SoulSync's API key is a read-only key: requests are off until it is an admin key")
 			case err != nil:
 				logger.Warn().Err(err).Msg("could not check SoulSync's API key; requests stay on, see the Issues page")
 			}
@@ -209,6 +212,7 @@ func main() {
 	cat.SetPhotos(covers)
 	api.New(cat, covers, authn, known, flow, problems, logger).
 		Artists(cat).
+		SoulSync(soulSettings).
 		Playlists(flow).
 		Notifications(notifySettings, notify.NewUserSettings(ntfyStore, notifySettings, ntfy, logger)).
 		Routes(mux)
