@@ -1002,6 +1002,13 @@ function App() {
       return !!t.recording && t.hasFile !== true;
     },
 
+    // sheetPickable: a missing track on the album page can be ticked straight in
+    // the list (the Request button then sends what is ticked) while the album can
+    // be requested by this person and nothing has just been sent.
+    sheetPickable(t) {
+      return !!this.detail && this.detail.canRequest && this.mayRequest() && !this.requestNote && !this.requesting && this.pickable(t);
+    },
+
     missingTracks() {
       return this.tracks().filter((t) => this.pickable(t));
     },
@@ -1088,6 +1095,7 @@ function App() {
           exists: 'This album is already in the library.',
         }[data.result] || 'Requested.';
         this.reqDialog = false;
+        this.picked = {};
         await this.loadDetail(id);
       } catch (e) {
         if (this.selected && this.selected.id === id) this.requestError = e.message;

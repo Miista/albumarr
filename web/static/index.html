@@ -671,11 +671,12 @@
             <p class="note-text" v-if="detail.status === 'pending' && !detail.pendingRequest">A request for this album is waiting for an approver.</p>
             <div class="request" v-if="(detail.canRequest && mayRequest()) || (detail.status === 'available' && mayRequest()) || requestNote || requestError">
               <button type="button" class="btn in-library" v-if="detail.status === 'available' && mayRequest()" disabled>In library</button>
-              <button type="button" class="btn primary" v-if="detail.canRequest && mayRequest() && !requestNote" @click="openRequestDialog()" :disabled="requesting">
-                {{ detail.earlierApproval ? 'Request again' : 'Request' }}
+              <button type="button" class="btn primary" v-if="detail.canRequest && mayRequest() && !requestNote" @click="pickCount() ? confirmRequest() : openRequestDialog()" :disabled="requesting">
+                <span class="spinner" v-if="requesting && !reqDialog"></span>{{ pickCount() ? requestLabel() : detail.earlierApproval ? 'Request again' : 'Request' }}
               </button>
               <p class="note-text" v-if="detail.earlierApproval && detail.canRequest && mayRequest() && !requestNote">{{ detail.earlierApproval.byYou ? 'You requested this and it was approved' : 'This was requested and approved' }} {{ ago(detail.earlierApproval.at) }}, and it is not in the library yet. SoulSync may still be looking; see its wishlist. {{ canApprove() ? 'Requesting it again puts it on the wishlist again.' : 'Requesting it again sends it to an approver.' }}</p>
               <p class="ok-text" v-if="requestNote">{{ requestNote }}</p>
+              <p class="error-text" v-if="requestError && !reqDialog" role="alert">{{ requestError }}</p>
             </div>
             <a class="ext-link" :href="detail.musicbrainzUrl" target="_blank" rel="noopener noreferrer">View on MusicBrainz &#8599;</a>          </div>
           <div class="sheet-details" v-if="!detail && detailLoading" role="status" aria-label="Loading details">
@@ -702,10 +703,11 @@
         <div v-for="g in discs()" :key="g.disc">
           <div class="disc-label" v-if="discs().length > 1">Disc {{ g.disc }}</div>
           <ol class="tracklist">
-            <li v-for="t in g.tracks" :class="{ missing: t.hasFile === false }">
+            <li v-for="t in g.tracks" :class="{ missing: t.hasFile === false, pickable: sheetPickable(t), picked: sheetPickable(t) && !!picked[t.recording] }" @click="sheetPickable(t) && togglePick(t)">
               <span class="num">{{ t.number }}</span>
               <span class="name">{{ t.title }}<span class="track-artist" v-if="t.artist"> · {{ t.artist }}</span></span>
               <span class="have" v-if="t.hasFile === true" title="In library" aria-label="In library">&#10003;</span>
+              <input type="checkbox" class="have-pick" v-else-if="sheetPickable(t)" :checked="!!picked[t.recording]" @click.stop @change="togglePick(t)" :aria-label="'Pick ' + t.title">
               <span class="have off" v-else-if="t.hasFile === false" title="Not in library" aria-label="Not in library">&ndash;</span>
               <span class="dur">{{ fmtDuration(t.durationMs) }}</span>
             </li>

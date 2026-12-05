@@ -332,6 +332,10 @@ h1 { margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.03em; }
 .tracklist .have { color: var(--green); text-align: center; }
 .tracklist .have.off { color: var(--faint); }
 .tracklist li.missing .name { color: var(--muted-2); }
+.tracklist li.pickable { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.tracklist li.pickable:hover { background: rgba(127,127,127,.06); }
+.tracklist li.picked .name { color: inherit; }
+.tracklist .have-pick { justify-self: center; align-self: center; margin: 0; width: 16px; height: 16px; accent-color: oklch(0.6 0.2 290); cursor: pointer; }
 .tracklist .track-artist { color: var(--faint); }
 .req-picked { font-size: 12px; color: var(--faint); margin-top: 2px; overflow-wrap: anywhere; }
 .kind-pill.tracks { background: oklch(0.55 0.17 250 / .92); }
