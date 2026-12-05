@@ -486,6 +486,11 @@ type Named struct {
 // library, by name and artist, the way its own search page badges results
 // (POST /api/enhanced-search/library-check). The answers are in the order asked.
 // It matches by name because the library mostly carries no MusicBrainz IDs.
+//
+// What is not found under an artist credit with a quoted nickname is asked once
+// more without it: MusicBrainz credits Anders "Anden" Matthesen where the file
+// says Anders Matthesen, and SoulSync folds case and accents but not that. If the
+// second ask fails, the first answers stand.
 func (c *Client) LibraryCheck(ctx context.Context, albums, tracks []Named) (albumsIn, tracksIn []bool, err error) {
 	if !c.Enabled() {
 		return nil, nil, ErrNotConfigured
@@ -495,6 +500,60 @@ func (c *Client) LibraryCheck(ctx context.Context, albums, tracks []Named) (albu
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
+	albumsIn, tracksIn, err = c.libraryCheck(ctx, albums, tracks)
+	if err != nil {
+		return nil, nil, err
+	}
+	againAlbums, albumAt := retryWithoutNickname(albums, albumsIn)
+	againTracks, trackAt := retryWithoutNickname(tracks, tracksIn)
+	if len(againAlbums) == 0 && len(againTracks) == 0 {
+		return albumsIn, tracksIn, nil
+	}
+	a2, t2, err := c.libraryCheck(ctx, againAlbums, againTracks)
+	if err != nil {
+		return albumsIn, tracksIn, nil
+	}
+	for i, in := range a2 {
+		albumsIn[albumAt[i]] = albumsIn[albumAt[i]] || in
+	}
+	for i, in := range t2 {
+		tracksIn[trackAt[i]] = tracksIn[trackAt[i]] || in
+	}
+	return albumsIn, tracksIn, nil
+}
+
+// retryWithoutNickname is what was not found and whose artist credit reads
+// differently without its quoted nickname, with where each came from.
+func retryWithoutNickname(asked []Named, found []bool) (again []Named, at []int) {
+	for i, n := range asked {
+		if found[i] {
+			continue
+		}
+		if plain := WithoutNickname(n.Artist); plain != n.Artist && plain != "" {
+			again = append(again, Named{Name: n.Name, Artist: plain})
+			at = append(at, i)
+		}
+	}
+	return again, at
+}
+
+// nickname is a quoted word or words inside a name, in straight or typographic
+// quotes: the "Anden" in Anders "Anden" Matthesen.
+var nickname = regexp.MustCompile(`\s*(?:"[^"]+"|“[^”]+”|„[^“”]+[“”]|'[^']+'|‘[^’]+’)\s*`)
+
+// WithoutNickname drops quoted nicknames from an artist credit and tidies the
+// spaces: Anders "Anden" Matthesen is Anders Matthesen. A name that is all quote
+// is left as it is.
+func WithoutNickname(artist string) string {
+	plain := strings.Join(strings.Fields(nickname.ReplaceAllString(artist, " ")), " ")
+	if plain == "" {
+		return artist
+	}
+	return plain
+}
+
+// libraryCheck is one ask of the library check.
+func (c *Client) libraryCheck(ctx context.Context, albums, tracks []Named) (albumsIn, tracksIn []bool, err error) {
 	if albums == nil {
 		albums = []Named{}
 	}

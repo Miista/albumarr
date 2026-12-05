@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -285,6 +286,50 @@ func TestLibraryCheckAsksByNameAndAnswersInOrder(t *testing.T) {
 	}
 	if a, tr, err := c.LibraryCheck(context.Background(), nil, nil); err != nil || len(a) != 0 || len(tr) != 0 || f.checks != 1 {
 		t.Errorf("asking about nothing asks SoulSync nothing: %v %v %v, %d checks", a, tr, err, f.checks)
+	}
+}
+
+func TestANicknamedCreditIsAskedAgainWithoutIt(t *testing.T) {
+	c, f := rig(t)
+	// The file says Anders Matthesen; MusicBrainz credits the nickname too.
+	f.owned = map[string]bool{"Jul på Vesterbro|Anders Matthesen": true, "Lucky|Radiohead": true}
+	_, tracks, err := c.LibraryCheck(context.Background(), nil, []Named{
+		{Name: "Lucky", Artist: "Radiohead"},                           // found at once
+		{Name: "Jul på Vesterbro", Artist: "Anders “Anden” Matthesen"}, // found the second time
+		{Name: "Airbag", Artist: "Radiohead"},                          // missing, no nickname: not asked again
+		{Name: "Nowhere", Artist: `Someone "Nick" Else`},               // missing either way
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []bool{true, true, false, false}; fmt.Sprint(tracks) != fmt.Sprint(want) {
+		t.Errorf("tracks %v, want %v", tracks, want)
+	}
+	if f.checks != 2 {
+		t.Errorf("%d checks, want 2", f.checks)
+	}
+
+	// Nothing nicknamed among the misses: one ask only.
+	f.checks = 0
+	if _, _, err := c.LibraryCheck(context.Background(), nil, []Named{{Name: "Airbag", Artist: "Radiohead"}}); err != nil || f.checks != 1 {
+		t.Errorf("%d checks, %v", f.checks, err)
+	}
+}
+
+func TestWithoutNickname(t *testing.T) {
+	for in, want := range map[string]string{
+		`Anders "Anden" Matthesen`:  "Anders Matthesen",
+		"Anders “Anden” Matthesen":  "Anders Matthesen",
+		"Anders ‘Anden’ Matthesen":  "Anders Matthesen",
+		"Anders „Anden“ Matthesen":  "Anders Matthesen",
+		`Dwayne "The Rock" Johnson`: "Dwayne Johnson",
+		"Radiohead":                 "Radiohead",
+		"Guns N' Roses":             "Guns N' Roses",
+		`"Weird Al"`:                `"Weird Al"`,
+	} {
+		if got := WithoutNickname(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
 	}
 }
 
