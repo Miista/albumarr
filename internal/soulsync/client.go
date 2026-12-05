@@ -279,6 +279,10 @@ type Profile struct {
 // Profiles lists SoulSync's profiles that can hold a playlist: not the guest, not
 // a turned-off one. SoulSync does not say which identity-provider account a
 // profile is linked to, so the caller matches people to profiles another way.
+//
+// It reads the API's /api/v1/profiles, not the web UI's /api/profiles: with
+// sign-in on, the web UI's list goes by the browser session, and a key is not a
+// signed-in admin there, so it gets profile 1 alone (SoulSync #2162).
 func (c *Client) Profiles(ctx context.Context) ([]Profile, error) {
 	if !c.configured() {
 		return nil, ErrNotConfigured
@@ -286,18 +290,20 @@ func (c *Client) Profiles(ctx context.Context) ([]Profile, error) {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	var out struct {
-		Profiles []struct {
-			ID       json.Number `json:"id"`
-			Name     string      `json:"name"`
-			Disabled bool        `json:"disabled"`
-			IsGuest  bool        `json:"is_guest"`
-		} `json:"profiles"`
+		Data struct {
+			Profiles []struct {
+				ID       json.Number `json:"id"`
+				Name     string      `json:"name"`
+				Disabled bool        `json:"disabled"`
+				IsGuest  bool        `json:"is_guest"`
+			} `json:"profiles"`
+		} `json:"data"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/api/profiles", nil, &out); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/api/v1/profiles", nil, &out); err != nil {
 		return nil, err
 	}
 	list := []Profile{}
-	for _, p := range out.Profiles {
+	for _, p := range out.Data.Profiles {
 		id, err := p.ID.Int64()
 		if err != nil || id <= 0 || p.Disabled || p.IsGuest {
 			continue

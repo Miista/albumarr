@@ -130,14 +130,20 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write([]byte(`{"success": true, "data": {"started": true}, "error": null}`))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/profiles":
-		// An admin's view (core/permissions.py profile_view_for): every field but
-		// no linked identity. The guest and a turned-off profile are listed too.
+		// The web UI's list with sign-in on (api/user_profiles.py, #2162): a key is
+		// not a signed-in admin, so it sees only profile 1. Kept for the key check.
 		_, _ = w.Write([]byte(`{"success": true, "profiles": [
+			{"id": 1, "name": "Alice", "is_admin": true, "disabled": false, "is_guest": false, "signin": "oidc"}
+		]}`))
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/profiles":
+		// The API's list (api/profiles.py): every profile, in the v1 envelope. The
+		// guest and a turned-off profile are listed too.
+		_, _ = w.Write([]byte(`{"success": true, "error": null, "data": {"profiles": [
 			{"id": 1, "name": "Alice", "is_admin": true, "disabled": false, "is_guest": false, "signin": "oidc"},
 			{"id": 2, "name": " bob ", "is_admin": false, "disabled": false, "is_guest": false, "signin": "oidc"},
 			{"id": 3, "name": "Guest", "is_admin": false, "disabled": false, "is_guest": true, "signin": "picker"},
 			{"id": 4, "name": "Old", "is_admin": false, "disabled": true, "is_guest": false, "signin": "password"}
-		]}`))
+		]}}`))
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
