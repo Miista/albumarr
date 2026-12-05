@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # next: soulseerr before it lands on main, published as :next. Delete the branch (and
+    # this entry) once it has.
+    branches: [main, next]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -127,12 +129,13 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=next,enable=${{ github.ref == 'refs/heads/next' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=,format=short
 
       # A pull request builds both platforms (so a Dockerfile problem shows up before the
-      # merge) but publishes nothing; a push to main or a tag publishes, with a build
+      # merge) but publishes nothing; a push to main or next, or a tag, publishes, with a build
       # provenance attestation and an SBOM attached to the image.
       - name: Build, and push when this is a push
         uses: docker/build-push-action@v6
