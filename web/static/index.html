@@ -289,7 +289,7 @@
           <div class="field">
             <label class="field-label" for="s-key">API key <span class="lock-label" v-if="slock('api_key')" :title="slockText('api_key')">{{ slockText('api_key') }}</span></label>
             <input id="s-key" class="input plain" :class="{ locked: slock('api_key') }" type="password" v-model="sform.api_key" :readonly="slock('api_key') ? true : null" :placeholder="scfg.values.api_key_set ? scfg.values.api_key + ' (saved, type to replace)' : 'SoulSync → Settings → SoulSync API'" autocomplete="new-password" autocapitalize="off" spellcheck="false">
-            <p class="hint">An <strong>admin</strong> key: soulseerr puts requests on each person's own wishlist, which a read key may not. Changing the address means typing the key again.</p>
+            <p class="hint">An <strong>admin</strong> key. Changing the address means typing the key again.</p>
           </div>
         </div>
         <div class="card-foot">
